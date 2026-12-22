@@ -52,11 +52,47 @@ On disk:
 
 ### Layout
 
-An mmap'd file: two header pages (slot A on page 0, slot B on page 1), then a
-tombstone bitset, then the page-aligned `f32 * dim * capacity` vector region. A
-vector's **ordinal is its position** — `vectors_offset + ordinal*dim*4` — not an
-append counter. That positional identity is what makes replay idempotent (see
-below).
+An mmap'd file (format v4): two header pages (slot A on page 0, slot B on
+page 1), then the page-aligned `f32 * dim * capacity` vector region, then four
+derived regions, each page-aligned and indexed by ordinal like the vectors:
+
+```text
+vectors                f32 × dim                 per row   the data
+codes                  4 bits × dim (128-dim blocks)         tier 1
+row parameters         16 bytes                              tier 1 scale, ‖x − x̂‖, ‖x̂‖, flags
+refinement codes       4 bits × dim                          tier 2: codes of x − x̂
+refinement parameters  16 bytes                              tier 2 scale, ‖x − x̂ − r̂‖, ‖x̂ + r̂‖
+```
+
+A vector's **ordinal is its position** — `vectors_offset + ordinal*dim*4` — not
+an append counter. That positional identity is what makes replay idempotent
+(see below). The codes are a pure function of the vector, written by the same
+`write_at` before the row is published, so replay, compaction and backup carry
+them along with no code of their own. A v3 file (vectors only) is upgraded in
+place at open.
+
+### Search (`search.rs`, `quant.rs`)
+
+Still exact, still a pass over every admitted row — but over its 4-bit codes,
+an eighth of the vector's bytes:
+
+1. **Bound** (parallel over row ranges). An integer dot product of the row's
+   codes with the `i8`-quantized query, plus the stored error norms, gives an
+   interval the `f32` score provably cannot leave (Cauchy–Schwarz on both
+   quantization errors, widened by the `f32` kernel's own rounding bound).
+   Each thread keeps the `k` best lower bounds and every row whose upper bound
+   still reaches the `k`-th of them.
+2. **Re-score.** The `k` best lower bounds' exact scores give a threshold `T`
+   that `k` rows reach. Survivors are bounded again with their refinement
+   codes (~15× tighter); only rows still reaching `T` are scored from their
+   `f32` vectors.
+
+Any row left out has an upper bound below `T`, so it cannot be in the top `k`;
+re-scored rows use the same `f32` kernel the exhaustive scan does, and ties go
+to the lower ordinal, so the answer is identical to an exhaustive scan's, bit
+for bit (`quantized_tests` pits them against each other). The data decides
+only how many rows pass 2 reads, never what comes back. At 1M × 768 random
+vectors: ~2% reach pass 2, ~40 are read as `f32`.
 
 ```text
 page 0:  header slot A   (64 bytes used)

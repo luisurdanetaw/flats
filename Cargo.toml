@@ -65,3 +65,8 @@ harness = false
 [[test]]
 name = "failpoints"
 required-features = ["failpoints"]
+
+# The 1M x 768 benchmark (builds a ~3.5 GB database under target/ once).
+[[bench]]
+name = "search_1m"
+harness = false

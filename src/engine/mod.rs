@@ -1013,9 +1013,14 @@ impl IndexApplier {
         // spanning a whole statement. Every installed row must be readable in
         // both stores before anything publishes it, or a snapshot could admit
         // a row the tuple store has never seen.
+        // The vectors in one call, so their codes are computed in parallel.
+        let vectors: Vec<(u64, &[f32])> = install
+            .iter()
+            .map(|r| (r.ordinal, r.vector.as_slice()))
+            .collect();
+        w.flat.write_many(&vectors).map_err(to_io)?;
         for row in install {
             let ord32 = ordinal32(row.ordinal)?;
-            w.flat.write_at(row.ordinal, &row.vector).map_err(to_io)?;
             w.tuple.write_row(ord32, &row.metadata).map_err(to_io)?;
         }
         // ONE publish for the whole statement. `apply_mutation` holds the

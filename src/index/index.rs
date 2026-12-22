@@ -38,12 +38,30 @@
 //! hold `&MmapMut` — itself an aliasing violation. Caching the base sidesteps
 //! that entirely; the raw pointer is the explicit interior-mutability handle.
 //!
-//! # On-disk layout (version 3)
+//! # On-disk layout (version 4)
 //! ```text
 //! page 0:  header slot A   (64 bytes used)
 //! page 1:  header slot B   (64 bytes used)
 //! page 2:  vectors          (f32 * dim * capacity)
+//! next page boundary:
+//!          codes            (code_bytes(dim) * capacity: 4-bit, see `quant`)
+//! next page boundary:
+//!          row parameters   (16 bytes * capacity: scale, residual, norm, flags)
+//! next page boundary:
+//!          refinement codes (code_bytes(dim) * capacity: 4-bit codes of the
+//!                            first tier's residual)
+//! next page boundary:
+//!          refinement parameters (16 bytes * capacity: scale, residual, norm)
 //! ```
+//! Version 4 ADDED the codes and the row parameters — a 4-bit copy of every
+//! vector with the per-row error terms that make a search over it exact —
+//! and a second 4-bit tier that refines the first
+//! (`index::quant`, `index::search`). They are derived data — written by the
+//! same `write_at` that writes the vector, deterministically, so WAL replay and
+//! compaction rebuild them like everything else — but they move nothing in the
+//! vector region, and a v3 file has no room for them, so `open` refuses v3
+//! (`UnsupportedVersion`) rather than search it without them.
+//!
 //! Version 3 DROPPED the tombstone bitset that versions 1-2 kept on pages 2+.
 //! This index no longer decides what is visible — the metadata index's `live`
 //! bitmap is the sole authority, and every read filters through a liveness
@@ -56,8 +74,7 @@
 //! (newest valid `seq` wins on open) so a torn header flush can't lose the
 //! watermark. See the checkpoint ordering on [`Writer`].
 
-use std::cmp::{Ordering, Reverse};
-use std::collections::BinaryHeap;
+use std::cmp::Ordering;
 use std::fs::OpenOptions;
 use std::num::NonZeroUsize;
 use std::path::Path;
@@ -67,11 +84,17 @@ use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
 use memmap2::MmapMut;
 use roaring::RoaringBitmap;
 
+use super::quant::{self, PARAM_BYTES, REFINE_BYTES, RefineParams, RowParams};
+use super::search::{self, Filter, SearchOptions, SearchStats};
 use crate::error::{Error, Result};
-use crate::simd::dot;
 
 const MAGIC: u32 = u32::from_le_bytes(*b"FLAT");
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
+/// The previous format: vectors only. `open` upgrades it in place (see
+/// [`upgrade_v3`]).
+const LEGACY_VERSION: u32 = 3;
+/// Rows below which `write_many` quantizes on one thread.
+const QUANTIZE_PER_THREAD: usize = 512;
 const F32_BYTES: usize = std::mem::size_of::<f32>(); // 4
 const PAGE: usize = 4096;
 
@@ -127,6 +150,8 @@ impl Ord for SearchResult {
 /// Decoded contents of one header slot.
 #[derive(Debug, Clone, Copy)]
 struct Slot {
+    /// [`VERSION`], or [`LEGACY_VERSION`] in a file not yet upgraded.
+    version: u32,
     dim: u32,
     count: u32,
     last_lsn: u64,
@@ -136,7 +161,7 @@ struct Slot {
 
 /// Shared state behind both handles. Mutated only by the unique [`Writer`];
 /// read by any number of [`Reader`]s, synchronized through `count`.
-struct FlatIndexInner {
+pub(super) struct FlatIndexInner {
     /// Owns the mapping. Never referenced after construction — all access goes
     /// through `base` (see module docs). Kept here so the mapping outlives the
     /// handles; dropped (unmapped) when the last `Arc` goes away.
@@ -149,6 +174,15 @@ struct FlatIndexInner {
     dim: NonZeroUsize,
     capacity: usize,
     vectors_offset: usize,
+    /// Start of the 4-bit codes, `code_stride` bytes per row.
+    codes_offset: usize,
+    code_stride: usize,
+    /// Start of the row parameters, [`PARAM_BYTES`] per row.
+    params_offset: usize,
+    /// Start of the refinement codes, `code_stride` bytes per row.
+    refine_offset: usize,
+    /// Start of the refinement parameters, [`REFINE_BYTES`] per row.
+    refine_params_offset: usize,
     /// High-water mark: `max(written ordinal) + 1`. THE publication point.
     count: AtomicU32,
 }
@@ -173,7 +207,7 @@ unsafe impl Send for FlatIndexInner {}
 unsafe impl Sync for FlatIndexInner {}
 
 impl FlatIndexInner {
-    fn count(&self) -> usize {
+    pub(super) fn count(&self) -> usize {
         self.count.load(AtomicOrdering::Acquire) as usize
     }
 
@@ -181,7 +215,7 @@ impl FlatIndexInner {
     /// count). ONE row: see the `Send`/`Sync` note for why no slice may span
     /// rows. The caller must only ask for a row that is fully written — one
     /// its liveness snapshot admits, or any row when no writer runs.
-    fn row(&self, id: usize, count: usize) -> &[f32] {
+    pub(super) fn row(&self, id: usize, count: usize) -> &[f32] {
         let dim = self.dim.get();
         debug_assert!(id < count && count <= self.capacity, "row {id} outside the published {count}");
         // SAFETY:
@@ -201,20 +235,112 @@ impl FlatIndexInner {
             std::slice::from_raw_parts(p, dim)
         }
     }
+
+    /// Row `id`'s 4-bit codes. Same contract as [`row`](Self::row): one row,
+    /// `id < count`, and only a row that is fully written.
+    pub(super) fn codes(&self, id: usize, count: usize) -> &[u8] {
+        debug_assert!(id < count && count <= self.capacity, "codes {id} outside the published {count}");
+        // SAFETY: the codes region holds `capacity * code_stride` bytes from
+        // `codes_offset` (sized by `layout`, checked against the mapping at
+        // open), and `id < count <= capacity`, so the row's bytes are in
+        // bounds. `u8` needs no alignment. The codes are written by the same
+        // `write_at` as the vector and before the row is published, so the
+        // reasoning in `row` about fully-written rows applies unchanged.
+        unsafe {
+            let p = self.base.add(self.codes_offset + id * self.code_stride);
+            std::slice::from_raw_parts(p, self.code_stride)
+        }
+    }
+
+    /// Row `id`'s quantization parameters. Same contract as [`row`](Self::row).
+    pub(super) fn params(&self, id: usize, count: usize) -> RowParams {
+        debug_assert!(id < count && count <= self.capacity, "params {id} outside the published {count}");
+        let mut b = [0u8; PARAM_BYTES];
+        // SAFETY: the parameter region holds `capacity * PARAM_BYTES` bytes
+        // from `params_offset` and `id < capacity`, so the read is in bounds;
+        // it copies into a local array (no reference into the mapping is
+        // kept). Written by `write_at` before the row is published, as in `row`.
+        unsafe {
+            let p = self.base.add(self.params_offset + id * PARAM_BYTES);
+            std::ptr::copy_nonoverlapping(p, b.as_mut_ptr(), PARAM_BYTES);
+        }
+        RowParams::from_le_bytes(b)
+    }
+
+    /// Row `id`'s refinement codes. Same contract as [`row`](Self::row).
+    pub(super) fn refine_codes(&self, id: usize, count: usize) -> &[u8] {
+        debug_assert!(id < count && count <= self.capacity, "refine {id} outside the published {count}");
+        // SAFETY: as for `codes` — the refinement region holds `capacity *
+        // code_stride` bytes from `refine_offset`, `id < capacity`, and the
+        // bytes are written by `write_at` before the row is published.
+        unsafe {
+            let p = self.base.add(self.refine_offset + id * self.code_stride);
+            std::slice::from_raw_parts(p, self.code_stride)
+        }
+    }
+
+    /// Row `id`'s refinement parameters. Same contract as [`row`](Self::row).
+    pub(super) fn refine_params(&self, id: usize, count: usize) -> RefineParams {
+        debug_assert!(id < count && count <= self.capacity, "refine {id} outside the published {count}");
+        let mut b = [0u8; REFINE_BYTES];
+        // SAFETY: as for `params` — in bounds (`id < capacity`, region sized
+        // by `layout`), copied into a local array, written before publication.
+        unsafe {
+            let p = self.base.add(self.refine_params_offset + id * REFINE_BYTES);
+            std::ptr::copy_nonoverlapping(p, b.as_mut_ptr(), REFINE_BYTES);
+        }
+        RefineParams::from_le_bytes(b)
+    }
 }
 
-/// Geometry helpers (independent of any handle).
-fn vectors_offset(_capacity: usize) -> usize {
-    VECTORS_OFFSET
+/// Where each region of a file for `(dim, capacity)` starts, and its size.
+#[derive(Debug, Clone, Copy)]
+struct Layout {
+    vectors: usize,
+    codes: usize,
+    code_stride: usize,
+    params: usize,
+    refine: usize,
+    refine_params: usize,
+    total: usize,
 }
-fn bytes_for(dim: usize, capacity: usize) -> Result<usize> {
-    let vec_bytes = dim
-        .checked_mul(capacity)
-        .and_then(|v| v.checked_mul(F32_BYTES))
-        .ok_or(Error::CapacityOverflow { dim, capacity })?;
-    vectors_offset(capacity)
-        .checked_add(vec_bytes)
-        .ok_or(Error::CapacityOverflow { dim, capacity })
+
+fn layout(dim: usize, capacity: usize) -> Result<Layout> {
+    let overflow = || Error::CapacityOverflow { dim, capacity };
+    let region = |per_row: usize| capacity.checked_mul(per_row);
+    let page_up = |at: usize| at.checked_next_multiple_of(PAGE);
+    let code_stride = quant::code_bytes(dim);
+    let vectors = VECTORS_OFFSET;
+    let codes = dim
+        .checked_mul(F32_BYTES)
+        .and_then(region)
+        .and_then(|b| vectors.checked_add(b))
+        .and_then(page_up)
+        .ok_or_else(overflow)?;
+    let params = region(code_stride)
+        .and_then(|b| codes.checked_add(b))
+        .and_then(page_up)
+        .ok_or_else(overflow)?;
+    let refine = region(PARAM_BYTES)
+        .and_then(|b| params.checked_add(b))
+        .and_then(page_up)
+        .ok_or_else(overflow)?;
+    let refine_params = region(code_stride)
+        .and_then(|b| refine.checked_add(b))
+        .and_then(page_up)
+        .ok_or_else(overflow)?;
+    let total = region(REFINE_BYTES)
+        .and_then(|b| refine_params.checked_add(b))
+        .ok_or_else(overflow)?;
+    Ok(Layout {
+        vectors,
+        codes,
+        code_stride,
+        params,
+        refine,
+        refine_params,
+        total,
+    })
 }
 fn slot_offset(slot: usize) -> usize {
     if slot == 0 {
@@ -246,7 +372,7 @@ impl FlatIndex {
             .truncate(true)
             .open(&tmp)?;
 
-        let len = bytes_for(dim.get(), capacity)?;
+        let len = layout(dim.get(), capacity)?.total;
         file.set_len(len as u64)?; // sparse: only touched pages occupy disk
         fail_point!("index.create.before_header");
 
@@ -255,6 +381,7 @@ impl FlatIndex {
 
         // Both slots written identically at seq 0; slot 0 is active by tie-break.
         let slot = Slot {
+            version: VERSION,
             dim: dim.get() as u32,
             count: 0,
             last_lsn: 0,
@@ -271,7 +398,7 @@ impl FlatIndex {
             std::fs::File::open(dir)?.sync_all()?;
         }
 
-        Ok(build(mmap, dim, capacity, 0, 0, 0, 0, 0))
+        build(mmap, dim, capacity, 0, 0, 0, 0, 0)
     }
 
     /// Opens an existing index file, selecting the freshest valid header slot.
@@ -280,11 +407,11 @@ impl FlatIndex {
 
         // SAFETY: file exists; we validate the header before any access and
         // never read past the length the header claims. Single-threaded here.
-        let mmap = unsafe { MmapMut::map_mut(&file)? };
+        let mut mmap = unsafe { MmapMut::map_mut(&file)? };
 
         let s0 = read_slot(&mmap, 0);
         let s1 = read_slot(&mmap, 1);
-        let (active_slot, slot) = match (s0, s1) {
+        let (mut active_slot, mut slot) = match (s0, s1) {
             (Some(a), Some(b)) => {
                 if b.seq > a.seq {
                     (1, b)
@@ -300,7 +427,7 @@ impl FlatIndex {
                     return Err(Error::BadMagic { got: magic });
                 }
                 let version = read_u32(&mmap, SLOT0_OFFSET + F_VERSION);
-                if version != VERSION {
+                if version != VERSION && version != LEGACY_VERSION {
                     return Err(Error::UnsupportedVersion { got: version });
                 }
                 return Err(Error::CorruptHeader);
@@ -309,11 +436,27 @@ impl FlatIndex {
 
         let dim = NonZeroUsize::new(slot.dim as usize).ok_or(Error::InvalidDimension)?;
         let capacity = slot.capacity as usize;
-        if mmap.len() < bytes_for(dim.get(), capacity)? {
+        if slot.version == LEGACY_VERSION {
+            let legacy_len = dim
+                .get()
+                .checked_mul(capacity)
+                .and_then(|n| n.checked_mul(F32_BYTES))
+                .and_then(|n| n.checked_add(VECTORS_OFFSET))
+                .ok_or(Error::CapacityOverflow {
+                    dim: dim.get(),
+                    capacity,
+                })?;
+            if mmap.len() < legacy_len {
+                return Err(Error::CorruptHeader);
+            }
+            drop(mmap); // remapped at the new length
+            (mmap, active_slot, slot) = upgrade_v3(&file, dim.get(), capacity, active_slot, slot)?;
+        }
+        if mmap.len() < layout(dim.get(), capacity)?.total {
             return Err(Error::CorruptHeader);
         }
 
-        Ok(build(
+        build(
             mmap,
             dim,
             capacity,
@@ -322,8 +465,76 @@ impl FlatIndex {
             slot.last_lsn,
             active_slot,
             slot.seq,
-        ))
+        )
     }
+}
+
+/// Upgrade a v3 file (vectors only) to v4, in place, at open.
+///
+/// v4 keeps the vector region where v3 had it and appends the codes and the
+/// row parameters after it, so the upgrade only adds:
+///   1. extend the file to the v4 length (sparse; never shrinks it);
+///   2. quantize every row below the checkpointed `count` into the new regions
+///      (both tiers)
+///      — rows past it, and any rewritten after the checkpoint, are written
+///      again by WAL replay, which computes their codes then;
+///   3. flush the data and the new length;
+///   4. write a v4 header into the SPARE slot, then flush it.
+///
+/// Until step 4 is durable the active header is still the v3 one, so a crash
+/// anywhere before it leaves a v3 file — longer than it was, which v3 rules
+/// allow — and the next open runs the upgrade again from the start. After it,
+/// the newest slot is v4 and the old v3 slot is ignored (and overwritten by
+/// the next checkpoint). Returns the new mapping, active slot and header.
+fn upgrade_v3(
+    file: &std::fs::File,
+    dim: usize,
+    capacity: usize,
+    active_slot: usize,
+    slot: Slot,
+) -> Result<(MmapMut, usize, Slot)> {
+    let geometry = layout(dim, capacity)?;
+    if file.metadata()?.len() < geometry.total as u64 {
+        file.set_len(geometry.total as u64)?;
+    }
+    // SAFETY: the file is open read-write and was just sized to at least
+    // `geometry.total`; nothing else maps it (the database lock is held and
+    // no handle exists yet), and the mapping is only touched through the safe
+    // `MmapMut` slice API below, single-threaded.
+    let mut mmap = unsafe { MmapMut::map_mut(file)? };
+    let count = (slot.count as usize).min(capacity);
+    let mut vector = vec![0f32; dim];
+    let mut codes = vec![0u8; geometry.code_stride];
+    let mut refine = vec![0u8; geometry.code_stride];
+    for id in 0..count {
+        let at = geometry.vectors + id * dim * F32_BYTES;
+        let (floats, _) = mmap[at..at + dim * F32_BYTES].as_chunks::<F32_BYTES>();
+        for (v, b) in vector.iter_mut().zip(floats) {
+            *v = f32::from_le_bytes(*b);
+        }
+        let (params, refined) = quant::quantize_row(&vector, &mut codes, &mut refine);
+        let c = geometry.codes + id * geometry.code_stride;
+        mmap[c..c + geometry.code_stride].copy_from_slice(&codes);
+        let p = geometry.params + id * PARAM_BYTES;
+        mmap[p..p + PARAM_BYTES].copy_from_slice(&params.to_le_bytes());
+        let r = geometry.refine + id * geometry.code_stride;
+        mmap[r..r + geometry.code_stride].copy_from_slice(&refine);
+        let rp = geometry.refine_params + id * REFINE_BYTES;
+        mmap[rp..rp + REFINE_BYTES].copy_from_slice(&refined.to_le_bytes());
+    }
+    mmap.flush()?;
+    file.sync_all()?;
+
+    let target = 1 - active_slot;
+    let upgraded = Slot {
+        version: VERSION,
+        seq: slot.seq + 1,
+        ..slot
+    };
+    let at = slot_offset(target);
+    write_slot(&mut mmap[at..at + SLOT_BYTES], &upgraded);
+    mmap.flush_range(at, SLOT_BYTES)?;
+    Ok((mmap, target, upgraded))
 }
 
 /// Wire up a `(Writer, Reader)` over a fresh `Arc<FlatIndexInner>`.
@@ -337,7 +548,8 @@ fn build(
     checkpoint_lsn: u64,
     active_slot: usize,
     seq: u64,
-) -> (Writer, Reader) {
+) -> Result<(Writer, Reader)> {
+    let geometry = layout(dim.get(), capacity)?;
     // Capture the write-provenance base BEFORE moving the mmap (and before any
     // sharing). The pointer targets the OS mapping, whose address is stable
     // regardless of where the `MmapMut` struct lives.
@@ -349,7 +561,12 @@ fn build(
         len,
         dim,
         capacity,
-        vectors_offset: vectors_offset(capacity),
+        vectors_offset: geometry.vectors,
+        codes_offset: geometry.codes,
+        code_stride: geometry.code_stride,
+        params_offset: geometry.params,
+        refine_offset: geometry.refine,
+        refine_params_offset: geometry.refine_params,
         count: AtomicU32::new(count),
     });
     let writer = Writer {
@@ -359,9 +576,11 @@ fn build(
         active_slot,
         seq,
         staged: None,
+        scratch: vec![0u8; geometry.code_stride],
+        scratch_refine: vec![0u8; geometry.code_stride],
     };
     let reader = Reader { inner };
-    (writer, reader)
+    Ok((writer, reader))
 }
 
 // ---------------------------------------------------------------------------
@@ -383,6 +602,10 @@ pub struct Writer {
     seq: u64,
     /// Staged-but-not-active checkpoint: `(slot, seq, count, last_lsn)`.
     staged: Option<(usize, u64, u32, u64)>,
+    /// One row of codes (and of refinement codes), built here before being
+    /// copied into the mapping.
+    scratch: Vec<u8>,
+    scratch_refine: Vec<u8>,
 }
 
 impl Writer {
@@ -391,6 +614,61 @@ impl Writer {
     /// The ordinal IS the position — never an append. Re-writing the same
     /// `(ordinal, vector)` is a no-op in effect, which makes WAL replay safe.
     pub fn write_at(&mut self, ordinal: u64, vector: &[f32]) -> Result<()> {
+        self.check_row(ordinal, vector)?;
+        // The row's codes and parameters, derived from the vector alone (so a
+        // replayed write produces the same bytes again).
+        let (params, refined) =
+            quant::quantize_row(vector, &mut self.scratch, &mut self.scratch_refine);
+        let codes = std::mem::take(&mut self.scratch);
+        let refine = std::mem::take(&mut self.scratch_refine);
+        self.place(ordinal as usize, vector, &codes, &refine, params, refined);
+        (self.scratch, self.scratch_refine) = (codes, refine);
+        Ok(())
+    }
+
+    /// [`write_at`](Self::write_at) for many rows, with their codes computed
+    /// on several threads — the cost a bulk insert would otherwise pay one
+    /// row at a time on the commit thread. Every row is checked before any is
+    /// written, so a refused batch writes nothing. The bytes written are the
+    /// same as row-by-row `write_at`s in this order (the codes are a pure
+    /// function of each vector).
+    pub fn write_many(&mut self, rows: &[(u64, &[f32])]) -> Result<()> {
+        for &(ordinal, vector) in rows {
+            self.check_row(ordinal, vector)?;
+        }
+        let stride = self.inner.code_stride;
+        let threads = search::host_threads().min(rows.len().div_ceil(QUANTIZE_PER_THREAD));
+        let chunks = search::fan_out(threads, rows.len(), |a, b| {
+            let n = b - a;
+            let mut codes = vec![0u8; n * stride];
+            let mut refine = vec![0u8; n * stride];
+            let params = rows[a..b]
+                .iter()
+                .zip(codes.chunks_exact_mut(stride))
+                .zip(refine.chunks_exact_mut(stride))
+                .map(|((&(_, v), c), r)| quant::quantize_row(v, c, r))
+                .collect::<Vec<_>>();
+            Ok((a, codes, refine, params))
+        })?;
+        for (a, codes, refine, params) in chunks {
+            for (i, (params, refined)) in params.into_iter().enumerate() {
+                let (ordinal, vector) = rows[a + i];
+                let at = i * stride..(i + 1) * stride;
+                self.place(
+                    ordinal as usize,
+                    vector,
+                    &codes[at.clone()],
+                    &refine[at],
+                    params,
+                    refined,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuse a row `write_at` could not place.
+    fn check_row(&self, ordinal: u64, vector: &[f32]) -> Result<()> {
         let dim = self.inner.dim.get();
         if vector.len() != dim {
             return Err(Error::DimensionMismatch {
@@ -403,31 +681,60 @@ impl Writer {
                 capacity: self.inner.capacity,
             });
         }
-        let ordinal = ordinal as usize;
+        Ok(())
+    }
+
+    /// Copy one checked row — vector, codes, parameters — into the mapping,
+    /// then publish the count.
+    fn place(
+        &mut self,
+        ordinal: usize,
+        vector: &[f32],
+        codes: &[u8],
+        refine: &[u8],
+        params: RowParams,
+        refined: RefineParams,
+    ) {
+        let dim = self.inner.dim.get();
+        let stride = self.inner.code_stride;
+        debug_assert!(vector.len() == dim && ordinal < self.inner.capacity);
+        debug_assert!(codes.len() == stride && refine.len() == stride);
         let offset = self.inner.vectors_offset + ordinal * dim * F32_BYTES;
         let byte_len = dim * F32_BYTES;
+        let (params, refined) = (params.to_le_bytes(), refined.to_le_bytes());
 
         // SAFETY: `[offset, offset+byte_len)` is within the mapping (ordinal <
-        // capacity). We are the unique Writer. No Reader references this row
-        // while we write it: Readers take one row at a time and only rows a
-        // liveness snapshot admits, and this row's liveness is published
-        // (metadata lock) only after this write returns. NOTE the published
-        // `count` may already exceed `ordinal` — records apply in log order,
-        // ordinals are allocated in caller order — so `count` alone does NOT
-        // protect this slot; liveness does. We write through `base`
-        // (whole-mapping write provenance) with a non-overlapping copy — no
-        // `&mut` slice is ever formed. Host is assumed little-endian (the
-        // on-disk format is LE); byte-swap here for BE.
+        // capacity, checked by `check_row`; every region sized by `layout`).
+        // We are the unique Writer. No Reader references this row while we
+        // write it: Readers take one row at a time and only rows a liveness
+        // snapshot admits, and this row's liveness is published (metadata
+        // lock) only after this write returns. NOTE the published `count` may
+        // already exceed `ordinal` — records apply in log order, ordinals are
+        // allocated in caller order — so `count` alone does NOT protect this
+        // slot; liveness does. Every copy goes through `base` (whole-mapping
+        // write provenance), is non-overlapping (local buffers into the
+        // mapping), and lands inside its own region at this ordinal's
+        // offset — no `&mut` slice is ever formed. The codes and parameters
+        // are lengths `stride`, PARAM_BYTES and REFINE_BYTES (asserted above /
+        // by type). Host is assumed little-endian (the on-disk format is LE);
+        // byte-swap the vector here for BE.
         unsafe {
-            let dst = self.inner.base.add(offset);
-            std::ptr::copy_nonoverlapping(vector.as_ptr() as *const u8, dst, byte_len);
+            let base = self.inner.base;
+            std::ptr::copy_nonoverlapping(vector.as_ptr() as *const u8, base.add(offset), byte_len);
+            let c = base.add(self.inner.codes_offset + ordinal * stride);
+            std::ptr::copy_nonoverlapping(codes.as_ptr(), c, stride);
+            let p = base.add(self.inner.params_offset + ordinal * PARAM_BYTES);
+            std::ptr::copy_nonoverlapping(params.as_ptr(), p, PARAM_BYTES);
+            let r = base.add(self.inner.refine_offset + ordinal * stride);
+            std::ptr::copy_nonoverlapping(refine.as_ptr(), r, stride);
+            let rp = base.add(self.inner.refine_params_offset + ordinal * REFINE_BYTES);
+            std::ptr::copy_nonoverlapping(refined.as_ptr(), rp, REFINE_BYTES);
         }
         // Publish. Release pairs with Readers' Acquire load; fetch_max keeps the
         // high-water mark monotonic and makes out-of-order replay a count no-op.
         self.inner
             .count
             .fetch_max(ordinal as u32 + 1, AtomicOrdering::Release);
-        Ok(())
     }
 
     /// Append `vector` at the current high-water mark (convenience for callers
@@ -469,7 +776,7 @@ impl Writer {
         )
     }
 
-    /// Step (a): flush the bitset + vector pages.
+    /// Step (a): flush every data page — vectors, codes and row parameters.
     pub fn sync_data(&self) -> Result<()> {
         let len = self.inner.len - VECTORS_OFFSET;
         self.inner._mmap.flush_range(VECTORS_OFFSET, len)?;
@@ -481,6 +788,7 @@ impl Writer {
         let target = 1 - self.active_slot;
         let seq = self.seq + 1;
         let slot = Slot {
+            version: VERSION,
             dim: self.inner.dim.get() as u32,
             count,
             last_lsn,
@@ -577,8 +885,8 @@ impl Reader {
         Some(self.inner.row(id, count))
     }
 
-    /// Brute-force top-`k` search over EVERY committed vector, minus this
-    /// index's own tombstones. Results are most-similar first.
+    /// Exact top-`k` search over EVERY committed vector. Results are
+    /// most-similar first.
     ///
     /// This form consults no liveness snapshot, so it can rank a row that the
     /// rest of the engine does not consider live yet. Callers that answer user
@@ -609,10 +917,18 @@ impl Reader {
     /// Both filters `None` means "no restriction" and is exactly
     /// [`Reader::search`].
     ///
-    /// Still a full pass over the vectors. A very selective filter would be
-    /// better served by iterating the bitmap and fetching those rows directly,
-    /// but that inverts the loop and loses the sequential scan the SIMD kernel
-    /// wants — worth measuring before assuming, and deliberately not done here.
+    /// # How
+    /// Two passes, exact either way (see `index::search`): 4-bit codes bound
+    /// every admitted row's score, then only the rows those bounds cannot rule
+    /// out are re-scored from their `f32` vectors. Large collections split the
+    /// first pass across threads. The scores returned are [`crate::simd::dot`]
+    /// of the query and the stored vector — the same numbers an exhaustive
+    /// scan ranks by — and a tie goes to the lower ordinal.
+    ///
+    /// Still a full pass over the rows (over their codes, an eighth of the
+    /// vectors' bytes). A very selective filter would be better served by
+    /// iterating the bitmap and fetching those rows directly — worth measuring
+    /// before assuming, and deliberately not done here.
     pub fn search_filtered(
         &self,
         query: &[f32],
@@ -620,6 +936,23 @@ impl Reader {
         live: Option<&[u64]>,
         allowed: Option<&RoaringBitmap>,
     ) -> Result<Vec<SearchResult>> {
+        let opts = SearchOptions::default();
+        Ok(self.search_with(query, k, live, allowed, &opts)?.0)
+    }
+
+    /// [`search_filtered`](Self::search_filtered) with the algorithm and the
+    /// thread count chosen by the caller, and a report of what it did. Every
+    /// choice returns the same answer; this exists so tests can pit them
+    /// against each other and benches can measure them.
+    #[doc(hidden)]
+    pub fn search_with(
+        &self,
+        query: &[f32],
+        k: usize,
+        live: Option<&[u64]>,
+        allowed: Option<&RoaringBitmap>,
+        opts: &SearchOptions,
+    ) -> Result<(Vec<SearchResult>, SearchStats)> {
         let dim = self.inner.dim.get();
         if query.len() != dim {
             return Err(Error::DimensionMismatch {
@@ -630,58 +963,7 @@ impl Reader {
         if k == 0 {
             return Err(Error::InvalidTopK { k });
         }
-
-        // Reserve for the SMALLER of `k` and the rows that exist. `k` is a user
-        // operand (`SEARCH TOP k`) that the binder only floors at 1, so it can
-        // be `i64::MAX` — and `with_capacity` on that aborts the process with a
-        // capacity overflow. The heap never grows past the number of committed
-        // vectors anyway (the push below is guarded by `heap.len() < k`), so
-        // clamping costs nothing and removes the panic.
-        let committed = self.inner.count();
-        let mut heap = BinaryHeap::with_capacity(k.min(committed));
-
-        for id in 0..committed {
-            // A long scan can be stopped — `Db::interrupt` or a statement
-            // timeout — between blocks of rows, including before the first.
-            if id % crate::cancel::KERNEL_CHECK_EVERY == 0 {
-                crate::cancel::check()?;
-            }
-            // The liveness snapshot, and the ONLY liveness test: one shift and
-            // one AND, in front of the dot product. A row the snapshot does not
-            // admit is not this query's to return, however close it happens to
-            // be. With `live` as None this index has no opinion at all and
-            // returns every committed vector.
-            if let Some(live) = live
-                && live.get(id / 64).is_none_or(|w| w >> (id % 64) & 1 == 0)
-            {
-                continue;
-            }
-            // The prefilter, applied BEFORE the distance is even computed —
-            // excluded rows cost one bitmap probe instead of a dot product.
-            if let Some(allowed) = allowed
-                && !allowed.contains(id as u32)
-            {
-                continue;
-            }
-            // Only now, for a row the filters admit, is its memory touched.
-            let v = self.inner.row(id, committed);
-            let hit = SearchResult {
-                id: Ordinal(id as u32),
-                score: dot(query, v),
-            };
-            if heap.len() < k {
-                heap.push(Reverse(hit));
-            } else if let Some(Reverse(worst)) = heap.peek()
-                && hit.score > worst.score
-            {
-                heap.pop();
-                heap.push(Reverse(hit));
-            }
-        }
-
-        let mut out: Vec<SearchResult> = heap.into_iter().map(|Reverse(h)| h).collect();
-        out.sort_unstable_by(|a, b| b.score.total_cmp(&a.score));
-        Ok(out)
+        search::run(&self.inner, query, k, &Filter { live, allowed }, opts)
     }
 }
 
@@ -712,7 +994,8 @@ fn read_slot(mmap: &[u8], slot: usize) -> Option<Slot> {
     if read_u32(mmap, base + F_MAGIC) != MAGIC {
         return None;
     }
-    if read_u32(mmap, base + F_VERSION) != VERSION {
+    let version = read_u32(mmap, base + F_VERSION);
+    if version != VERSION && version != LEGACY_VERSION {
         return None;
     }
     let stored_crc = read_u32(mmap, base + F_CRC);
@@ -720,6 +1003,7 @@ fn read_slot(mmap: &[u8], slot: usize) -> Option<Slot> {
         return None;
     }
     Some(Slot {
+        version,
         dim: read_u32(mmap, base + F_DIM),
         count: read_u32(mmap, base + F_COUNT),
         last_lsn: read_u64(mmap, base + F_LAST_LSN),
@@ -1204,5 +1488,305 @@ mod tests {
         let (_w, r) = FlatIndex::create(&path, dim(2), 4).unwrap();
         assert_eq!(r.vector_at(Ordinal(0)), None);
         assert_visibility_parity(&r, 2);
+    }
+}
+
+/// The two-pass search against the exhaustive scan, and the v3 upgrade.
+#[cfg(test)]
+mod quantized_tests {
+    use super::*;
+    use crate::index::search::Strategy;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn unit(&mut self) -> f32 {
+            (self.next() >> 40) as f32 / (1u64 << 24) as f32 - 0.5
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n.max(1)
+        }
+    }
+
+    /// Data sets meant to stress the bound: ties, duplicates, clusters,
+    /// extreme scales, and rows it cannot bound at all.
+    fn dataset(kind: usize, n: usize, d: usize, r: &mut Rng) -> Vec<Vec<f32>> {
+        let centroids: Vec<Vec<f32>> = (0..4).map(|_| (0..d).map(|_| r.unit()).collect()).collect();
+        (0..n)
+            .map(|i| match kind {
+                0 => (0..d).map(|_| r.unit()).collect(),
+                // Gaussian-ish, heavy-ish tails.
+                1 => (0..d).map(|_| (0..4).map(|_| r.unit()).sum::<f32>() * 3.0).collect(),
+                // Tight clusters: many rows score within the bound of each other.
+                2 => centroids[i % 4].iter().map(|c| c + r.unit() * 1e-3).collect(),
+                // Small integers: exact ties everywhere.
+                3 => (0..d).map(|_| (r.below(5) as f32) - 2.0).collect(),
+                // Every row identical.
+                4 => centroids[0].clone(),
+                // Extreme magnitudes, per row.
+                5 => {
+                    let scale = [1e-30f32, 1e-6, 1.0, 1e6, 1e12][i % 5];
+                    (0..d).map(|_| r.unit() * scale).collect()
+                }
+                // Rows the codes cannot bound: NaN, inf, zero, huge.
+                _ => match i % 7 {
+                    0 => vec![f32::NAN; d],
+                    1 => (0..d).map(|j| if j == 0 { f32::INFINITY } else { r.unit() }).collect(),
+                    2 => vec![0.0; d],
+                    3 => vec![1e20; d],
+                    _ => (0..d).map(|_| r.unit()).collect(),
+                },
+            })
+            .collect()
+    }
+
+    fn opts(strategy: Strategy, threads: usize) -> SearchOptions {
+        SearchOptions {
+            threads: Some(threads),
+            strategy,
+        }
+    }
+
+    fn same(a: &[SearchResult], b: &[SearchResult]) -> bool {
+        a.len() == b.len()
+            && a.iter()
+                .zip(b)
+                .all(|(x, y)| x.id == y.id && x.score.to_bits() == y.score.to_bits())
+    }
+
+    #[test]
+    fn two_pass_returns_exactly_what_the_exhaustive_scan_does() {
+        let mut r = Rng(0xC0FF_EE00_1234_5678);
+        let dir = tempfile::tempdir().unwrap();
+        let mut case = 0;
+        for &d in &[1usize, 3, 64, 129, 300] {
+            for kind in 0..7 {
+                let n = [0usize, 1, 7, 400][(kind + d) % 4].max(if kind == 2 { 400 } else { 0 });
+                let path = dir.path().join(format!("c{case}.idx"));
+                case += 1;
+                let (mut w, reader) = FlatIndex::create(&path, NonZeroUsize::new(d).unwrap(), n.max(1)).unwrap();
+                for (i, v) in dataset(kind, n, d, &mut r).iter().enumerate() {
+                    w.write_at(i as u64, v).unwrap();
+                }
+                let live: Vec<u64> = (0..n.div_ceil(64).max(1)).map(|_| r.next()).collect();
+                let allowed: RoaringBitmap = (0..n as u32).filter(|i| i % 3 != 1).collect();
+                for q in 0..4 {
+                    let query: Vec<f32> = match q {
+                        0 => (0..d).map(|_| r.unit()).collect(),
+                        1 => reader.vector_at(Ordinal(0)).map_or(vec![1.0; d], |v| v.to_vec()),
+                        2 => vec![0.0; d],
+                        _ => (0..d).map(|_| r.unit() * 1e8).collect(),
+                    };
+                    for &k in &[1usize, 3, 10, n + 5] {
+                        for filter in 0..3 {
+                            let (l, a) = match filter {
+                                0 => (None, None),
+                                1 => (Some(&live[..]), None),
+                                _ => (Some(&live[..]), Some(&allowed)),
+                            };
+                            let want = reader
+                                .search_with(&query, k, l, a, &opts(Strategy::Exhaustive, 1))
+                                .unwrap()
+                                .0;
+                            for threads in [1, 3, 8] {
+                                for strategy in [Strategy::Quantized, Strategy::Exhaustive] {
+                                    let got = reader
+                                        .search_with(&query, k, l, a, &opts(strategy, threads))
+                                        .unwrap()
+                                        .0;
+                                    assert!(
+                                        same(&got, &want),
+                                        "d={d} kind={kind} n={n} q={q} k={k} filter={filter} \
+                                         threads={threads} {strategy:?}\n got {got:?}\nwant {want:?}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn two_pass_rescores_a_small_fraction_of_random_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = temp(&dir, "frac.idx");
+        let (d, n) = (256, 20_000);
+        let (mut w, reader) = FlatIndex::create(&path, NonZeroUsize::new(d).unwrap(), n).unwrap();
+        let mut r = Rng(42);
+        for i in 0..n {
+            let v: Vec<f32> = (0..d).map(|_| r.unit()).collect();
+            w.write_at(i as u64, &v).unwrap();
+        }
+        let query: Vec<f32> = (0..d).map(|_| r.unit()).collect();
+        let (got, stats) = reader
+            .search_with(&query, 10, None, None, &opts(Strategy::Quantized, 2))
+            .unwrap();
+        let want = reader
+            .search_with(&query, 10, None, None, &opts(Strategy::Exhaustive, 1))
+            .unwrap()
+            .0;
+        assert!(same(&got, &want));
+        assert!(stats.quantized);
+        // Tier 1 leaves a few percent; the refinement rules out nearly all of
+        // those, so very few rows are read as f32.
+        assert!(stats.refined < n / 10, "refined {} of {n}", stats.refined);
+        assert!(stats.rescored < n / 200, "re-scored {} of {n}", stats.rescored);
+        assert!(stats.rescored <= stats.refined);
+    }
+
+    #[test]
+    fn a_never_written_slot_below_the_count_scores_zero_either_way() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = temp(&dir, "holes.idx");
+        let (mut w, reader) = FlatIndex::create(&path, NonZeroUsize::new(4).unwrap(), 16).unwrap();
+        w.write_at(5, &[-1.0, -1.0, -1.0, -1.0]).unwrap();
+        for q in [[1.0f32, 1.0, 1.0, 1.0], [-1.0, 0.0, 0.0, 0.0]] {
+            let want = reader
+                .search_with(&q, 6, None, None, &opts(Strategy::Exhaustive, 1))
+                .unwrap()
+                .0;
+            let got = reader.search(&q, 6).unwrap();
+            assert!(same(&got, &want), "{got:?} vs {want:?}");
+        }
+    }
+
+    #[test]
+    fn an_interrupt_stops_every_search_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = temp(&dir, "stop.idx");
+        let (mut w, reader) = FlatIndex::create(&path, NonZeroUsize::new(8).unwrap(), 50_000).unwrap();
+        for i in 0..50_000u64 {
+            w.write_at(i, &[i as f32; 8]).unwrap();
+        }
+        let generation = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let watch = crate::cancel::Watch::start(&generation, None);
+        generation.fetch_add(1, AtomicOrdering::Release);
+        for strategy in [Strategy::Quantized, Strategy::Exhaustive] {
+            let got = crate::cancel::under(&watch, || {
+                reader.search_with(&[1.0; 8], 5, None, None, &opts(strategy, 4))
+            });
+            assert!(matches!(got, Err(Error::Interrupted { .. })), "{strategy:?}: {got:?}");
+        }
+    }
+
+    #[test]
+    fn write_many_writes_the_same_bytes_as_write_at() {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, n) = (200usize, 3000usize);
+        let mut r = Rng(77);
+        let rows: Vec<Vec<f32>> = (0..n).map(|_| (0..d).map(|_| r.unit()).collect()).collect();
+        // Out of order, as replay and allocation can be.
+        let order: Vec<u64> = (0..n as u64).map(|i| (i * 7919) % n as u64).collect();
+        let (a, b) = (temp(&dir, "a.idx"), temp(&dir, "b.idx"));
+        {
+            let (mut w, _r) = FlatIndex::create(&a, NonZeroUsize::new(d).unwrap(), n).unwrap();
+            for &o in &order {
+                w.write_at(o, &rows[o as usize]).unwrap();
+            }
+            w.sync().unwrap();
+        }
+        {
+            let (mut w, _r) = FlatIndex::create(&b, NonZeroUsize::new(d).unwrap(), n).unwrap();
+            let batch: Vec<(u64, &[f32])> = order.iter().map(|&o| (o, &rows[o as usize][..])).collect();
+            w.write_many(&batch).unwrap();
+            w.sync().unwrap();
+        }
+        assert!(std::fs::read(&a).unwrap() == std::fs::read(&b).unwrap());
+    }
+
+    #[test]
+    fn write_many_refuses_a_bad_batch_before_writing_any_of_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut w, r) = FlatIndex::create(&temp(&dir, "c.idx"), NonZeroUsize::new(2).unwrap(), 4).unwrap();
+        let ok = [1.0f32, 2.0];
+        let short = [1.0f32];
+        assert!(matches!(
+            w.write_many(&[(0, &ok[..]), (1, &short[..])]),
+            Err(Error::DimensionMismatch { .. })
+        ));
+        assert!(matches!(
+            w.write_many(&[(0, &ok[..]), (9, &ok[..])]),
+            Err(Error::CapacityExceeded { .. })
+        ));
+        assert_eq!(r.len(), 0);
+    }
+
+    fn temp(dir: &tempfile::TempDir, name: &str) -> std::path::PathBuf {
+        dir.path().join(name)
+    }
+
+    /// Rewrite a fresh v4 file as the v3 build would have left it: the same
+    /// vector region, no codes, both header slots saying version 3.
+    fn make_v3(path: &Path, d: usize, cap: usize, rows: &[Vec<f32>], garbage_tail: bool) {
+        {
+            let (mut w, _r) = FlatIndex::create(path, NonZeroUsize::new(d).unwrap(), cap).unwrap();
+            for (i, v) in rows.iter().enumerate() {
+                w.write_at(i as u64, v).unwrap();
+            }
+            w.sync().unwrap();
+        }
+        let mut bytes = std::fs::read(path).unwrap();
+        let v3_len = VECTORS_OFFSET + cap * d * F32_BYTES;
+        if garbage_tail {
+            // A crash mid-upgrade: the file was extended and partly filled,
+            // but the header never switched.
+            let mut r = Rng(5);
+            for b in &mut bytes[v3_len..] {
+                *b = r.next() as u8;
+            }
+        } else {
+            bytes.truncate(v3_len);
+        }
+        for slot in 0..2 {
+            let base = slot_offset(slot);
+            bytes[base + F_VERSION..base + F_VERSION + 4].copy_from_slice(&3u32.to_le_bytes());
+            let crc = crc32(&bytes[base..base + SLOT_CRC_COVERAGE]);
+            bytes[base + F_CRC..base + F_CRC + 4].copy_from_slice(&crc.to_le_bytes());
+        }
+        std::fs::write(path, &bytes).unwrap();
+    }
+
+    #[test]
+    fn a_v3_index_is_upgraded_in_place_and_searches_exactly() {
+        for garbage_tail in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = temp(&dir, "old.idx");
+            let (d, cap) = (96, 700);
+            let mut r = Rng(11);
+            let rows: Vec<Vec<f32>> = (0..600).map(|_| (0..d).map(|_| r.unit()).collect()).collect();
+            make_v3(&path, d, cap, &rows, garbage_tail);
+
+            let (_w, reader) = FlatIndex::open(&path).unwrap();
+            assert_eq!(reader.len(), 600);
+            for (i, v) in rows.iter().enumerate().step_by(97) {
+                assert_eq!(reader.vector_at(Ordinal(i as u32)), Some(&v[..]));
+            }
+            for _ in 0..5 {
+                let q: Vec<f32> = (0..d).map(|_| r.unit()).collect();
+                let want = reader
+                    .search_with(&q, 7, None, None, &opts(Strategy::Exhaustive, 1))
+                    .unwrap()
+                    .0;
+                let (got, stats) = reader
+                    .search_with(&q, 7, None, None, &opts(Strategy::Quantized, 2))
+                    .unwrap();
+                assert!(stats.quantized && same(&got, &want), "garbage_tail={garbage_tail}");
+            }
+            drop((_w, reader));
+            let bytes = std::fs::read(&path).unwrap();
+            assert_eq!(bytes.len(), layout(d, cap).unwrap().total);
+            // One slot is v4 now; the reopen picks it and needs no upgrade.
+            let versions: Vec<u32> = (0..2).map(|s| read_u32(&bytes, slot_offset(s) + F_VERSION)).collect();
+            assert!(versions.contains(&VERSION), "{versions:?}");
+            let (_w, reader) = FlatIndex::open(&path).unwrap();
+            assert_eq!(reader.len(), 600);
+        }
     }
 }

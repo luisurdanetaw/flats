@@ -93,7 +93,10 @@ jobs:
       #    On shared CI runners the throughput NUMBERS are noise; this is a smoke
       #    run that proves the kernels + parallel search compile in release and
       #    execute without panicking. Not a performance gate.
+      #    search_1m defaults to 1M rows (~3.5 GB of disk); 20k is enough here.
       - name: Benches (smoke run)
+        env:
+          FLATS_BENCH_ROWS: 20000
         run: cargo bench --locked
 
   # ── aarch64: native ARM runner ─────────────────────────────────────────────

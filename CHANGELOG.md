@@ -38,6 +38,14 @@ follow [docs/versioning.md](docs/versioning.md).
 
 ### Changed
 
+- **Search is ~6× faster at 1M vectors, and still exact.** It scans 4-bit
+  codes of every row (an eighth of the bytes) with a provable error bound per
+  row, re-checks the few rows the bound cannot rule out with a second 4-bit
+  tier, and scores only the rest from the `f32` vectors; a large collection
+  splits the scan across threads. Answers are identical, row for row and bit
+  for bit, to an exhaustive scan, ties included (the lower ordinal wins). The
+  index file is ~25% larger (768-dim), and each insert spends a few µs
+  computing codes.
 - **The public API is curated:** internal modules are private unless the
   `internals` feature is on (tests only, no semver).
 - **A damaged or missing store file is refused** when the WAL can't rebuild
@@ -79,3 +87,6 @@ All readable from earlier versions (`tests/upgrade.rs`):
   replay.
 - **Catalog v5:** adds `next_id` (v4) and the "files before registration"
   promise (v5). v3 and v4 catalogs open.
+- **Vector index v4:** adds two tiers of 4-bit codes and their per-row error
+  terms after the vector region (which does not move). A v3 index is upgraded
+  in place when it is opened.

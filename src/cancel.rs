@@ -86,6 +86,12 @@ pub(crate) fn under_current_or<T>(make: impl FnOnce() -> Watch, f: impl FnOnce()
     }
 }
 
+/// The watch installed on this thread, if any — for work a statement hands
+/// to other threads (the search fan-out), which must stop when it does.
+pub(crate) fn current() -> Option<Watch> {
+    CURRENT.with(|c| c.borrow().clone())
+}
+
 /// Stop if the statement running on this thread was interrupted or ran past
 /// its deadline. A no-op outside a statement.
 pub(crate) fn check() -> Result<()> {

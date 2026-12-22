@@ -59,3 +59,45 @@ pub unsafe fn dot(a: &[f32], b: &[f32]) -> f32 {
         sum
     }
 }
+
+/// NEON dot product of packed 4-bit codes with an `i8` query; see
+/// [`super::scalar::dot_q4`] for the layout and the exactness contract.
+///
+/// Nibbles are at most 15, so they multiply as signed bytes unchanged:
+/// `vmull_s8` gives exact `i16` products (`|15 * -128| = 1920`) and
+/// `vpadalq_s16` folds adjacent pairs into the `i32` accumulator.
+///
+/// # Safety
+///
+/// The caller must guarantee NEON is available.
+#[target_feature(enable = "neon")]
+pub unsafe fn dot_q4(codes: &[u8], query: &[i8]) -> i32 {
+    super::scalar::check_q4_shape(codes, query);
+    let blocks = codes.len() / super::scalar::Q4_BLOCK_BYTES;
+
+    // SAFETY: NEON is enabled for this function and confirmed by the caller.
+    // Every load is in bounds: block `b` reads codes `[64b, 64b + 64)` and
+    // query `[128b, 128b + 128)`, and the shape check pins `codes.len() == 64
+    // * blocks` and `query.len() == 128 * blocks`. `vld1q_*` need only byte
+    // alignment.
+    unsafe {
+        let mask = vdupq_n_u8(0x0F);
+        let mut acc = vdupq_n_s32(0);
+        let c = codes.as_ptr();
+        let q = query.as_ptr();
+        for b in 0..blocks {
+            for part in 0..4 {
+                let x = vld1q_u8(c.add(64 * b + 16 * part));
+                let lo = vreinterpretq_s8_u8(vandq_u8(x, mask));
+                let hi = vreinterpretq_s8_u8(vshrq_n_u8(x, 4));
+                let q_lo = vld1q_s8(q.add(128 * b + 16 * part));
+                let q_hi = vld1q_s8(q.add(128 * b + 64 + 16 * part));
+                acc = vpadalq_s16(acc, vmull_s8(vget_low_s8(lo), vget_low_s8(q_lo)));
+                acc = vpadalq_s16(acc, vmull_high_s8(lo, q_lo));
+                acc = vpadalq_s16(acc, vmull_s8(vget_low_s8(hi), vget_low_s8(q_hi)));
+                acc = vpadalq_s16(acc, vmull_high_s8(hi, q_hi));
+            }
+        }
+        vaddvq_s32(acc)
+    }
+}
