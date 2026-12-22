@@ -135,6 +135,11 @@ fn it_keeps_working_and_its_files_are_upgraded() {
         5,
         "so is the catalog"
     );
+    // The index upgrades in place at open (v3 -> v4: 4-bit codes added), and
+    // the close's checkpoint rewrites the other header slot at v4 too.
+    let idx = dir.path().join("collection-0/vectors.idx");
+    assert_eq!(version(&idx, 4), 4, "the vector index, slot A");
+    assert_eq!(version(&idx, 4096 + 4), 4, "the vector index, slot B");
 
     let db = Db::open(dir.path(), &[], DbOptions::default()).unwrap();
     let mut want = expected();

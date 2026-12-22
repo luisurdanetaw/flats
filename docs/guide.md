@@ -318,22 +318,29 @@ comparison cap: they are rebalanced internally so they stay cheap.
 
 ## Performance
 
-Search time is proportional to `rows × dim`: it reads every live vector once.
-Rough figures on a desktop CPU at 768 dimensions:
+Search is exact and still reads every live row, but through 4-bit codes of
+the vectors (an eighth of their bytes); only the few rows the codes cannot
+rule out are read in full. Time is still roughly proportional to
+`rows × dim`, and bound by memory bandwidth. Rough figures on a desktop CPU
+at 768 dimensions:
 
 | Live rows | One search |
 |---|---|
-| 20,000 | ~2 ms |
-| 1,000,000 | ~105 ms |
+| 200,000 | ~4.5 ms |
+| 1,000,000 | ~16 ms |
+
+On a machine with more memory bandwidth than the one measured (about
+34 GB/s), it is proportionally faster: the scan of the codes is the
+floor.
 
 - **Filter when you can.** A `WHERE` matching 10% of rows searched 1M rows in
-  ~27 ms.
+  ~4 ms.
 - **Throughput** stops scaling past a few concurrent searches: they compete
   for memory bandwidth.
 - **Smaller dimensions are proportionally faster.** A 384-dim model searches
   twice as fast as a 768-dim one.
-- Flats suits collections up to a few hundred thousand vectors at
-  interactive latency, and larger ones for batch or low-QPS work. Past that,
+- Flats suits collections up to around a million vectors at interactive
+  latency, and larger ones for batch or low-QPS work. Past that,
   an approximate (ANN) index is the right tool.
 
 ## Errors

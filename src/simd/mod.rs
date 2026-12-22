@@ -17,6 +17,14 @@
 //! 3. Every kernel uses single-rounding FMA: [`f32::mul_add`] in scalar,
 //!    `_mm256_fmadd_ps` on x86_64, `vfmaq_f32` on aarch64.
 //! 4. The scalar tail is identical across kernels.
+//!
+//! ## 4-bit codes
+//!
+//! [`dot_q4`] scores packed 4-bit codes against an `i8` query for the
+//! quantized first pass of a search (see `index::quant`). It is integer
+//! arithmetic with no possible overflow, so every path returns the SAME `i32`
+//! — parity is plain equality. It has its own dispatch, because its best path
+//! (AVX-512 VNNI) needs features the `f32` kernels do not.
 
 use core::sync::atomic::{AtomicU8, Ordering};
 
@@ -24,6 +32,9 @@ pub mod scalar;
 
 #[cfg(target_arch = "x86_64")]
 pub mod avx2;
+
+#[cfg(target_arch = "x86_64")]
+pub mod avx512;
 
 #[cfg(target_arch = "aarch64")]
 pub mod neon;
@@ -111,5 +122,103 @@ pub enum Kernel {
     /// x86_64 AVX2 + FMA path.
     Avx2Fma,
     /// aarch64 NEON path.
+    Neon,
+}
+
+pub use scalar::{Q4_BLOCK_BYTES, Q4_BLOCK_DIMS};
+
+const Q4_UNINIT: u8 = 0;
+const Q4_SCALAR: u8 = 1;
+#[cfg(target_arch = "x86_64")]
+const Q4_AVX2: u8 = 2;
+#[cfg(target_arch = "x86_64")]
+const Q4_AVX512: u8 = 3;
+#[cfg(target_arch = "aarch64")]
+const Q4_NEON: u8 = 4;
+
+static Q4_KIND: AtomicU8 = AtomicU8::new(Q4_UNINIT);
+
+fn detect_q4() -> u8 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if avx512::q4_supported() {
+            return Q4_AVX512;
+        }
+        if is_x86_feature_detected!("avx2") {
+            return Q4_AVX2;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            return Q4_NEON;
+        }
+    }
+    Q4_SCALAR
+}
+
+fn cached_q4_kind() -> u8 {
+    let v = Q4_KIND.load(Ordering::Relaxed);
+    if v != Q4_UNINIT {
+        return v;
+    }
+    // Same benign race as `cached_kind`: every thread detects the same answer.
+    let d = detect_q4();
+    Q4_KIND.store(d, Ordering::Relaxed);
+    d
+}
+
+/// Dot product of packed 4-bit codes with an `i8` query.
+///
+/// Layout and exactness contract: [`scalar::dot_q4`]. Selects the fastest
+/// kernel on first call and caches the choice. Panics unless `query.len() ==
+/// 2 * codes.len()` and both are whole blocks.
+pub fn dot_q4(codes: &[u8], query: &[i8]) -> i32 {
+    match cached_q4_kind() {
+        #[cfg(target_arch = "x86_64")]
+        Q4_AVX512 => {
+            // SAFETY: `cached_q4_kind` returns `Q4_AVX512` only after
+            // `avx512::q4_supported` confirmed avx512f, avx512bw and avx512vnni.
+            unsafe { avx512::dot_q4(codes, query) }
+        }
+        #[cfg(target_arch = "x86_64")]
+        Q4_AVX2 => {
+            // SAFETY: `cached_q4_kind` returns `Q4_AVX2` only after
+            // `is_x86_feature_detected!("avx2")`.
+            unsafe { avx2::dot_q4(codes, query) }
+        }
+        #[cfg(target_arch = "aarch64")]
+        Q4_NEON => {
+            // SAFETY: `cached_q4_kind` returns `Q4_NEON` only after
+            // `is_aarch64_feature_detected!("neon")`.
+            unsafe { neon::dot_q4(codes, query) }
+        }
+        _ => scalar::dot_q4(codes, query),
+    }
+}
+
+/// The kernel [`dot_q4`] dispatches to on this host (resolved on first call).
+pub fn selected_q4_kernel() -> Q4Kernel {
+    match cached_q4_kind() {
+        #[cfg(target_arch = "x86_64")]
+        Q4_AVX512 => Q4Kernel::Avx512Vnni,
+        #[cfg(target_arch = "x86_64")]
+        Q4_AVX2 => Q4Kernel::Avx2,
+        #[cfg(target_arch = "aarch64")]
+        Q4_NEON => Q4Kernel::Neon,
+        _ => Q4Kernel::Scalar,
+    }
+}
+
+/// The kernel selected for [`dot_q4`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Q4Kernel {
+    /// Portable scalar reference.
+    Scalar,
+    /// x86_64 AVX2 (`vpmaddubsw`).
+    Avx2,
+    /// x86_64 AVX-512 VNNI (`vpdpbusd`).
+    Avx512Vnni,
+    /// aarch64 NEON.
     Neon,
 }

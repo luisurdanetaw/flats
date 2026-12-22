@@ -3,3 +3,5 @@
 // surface is locked down.
 #[allow(clippy::module_inception)]
 pub mod index;
+pub(crate) mod quant;
+pub mod search;

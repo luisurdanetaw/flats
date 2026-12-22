@@ -134,16 +134,19 @@ full grammar and its rationale are in [`CLAUDE.md`](CLAUDE.md).
 
 ## Performance
 
-Flat search costs one pass over every live vector, so it is bounded by memory
-bandwidth. Measured on a Ryzen 7 8700F under WSL2 (7 GB VM), 768-dim `f32`,
-top-10, release build:
+Search is exact: one pass over 4-bit codes of every live row (an eighth of
+the vectors' bytes) with a provable error bound per row, then full `f32`
+scores for the few rows the bound cannot rule out. It is bounded by memory
+bandwidth. Measured on a Ryzen 7 8700F under WSL2 (7 GB VM, ~34 GB/s), 768-dim
+`f32`, top-10, release build (`cargo bench --bench search_1m`):
 
 | | 1M vectors |
 |---|---|
-| Search, one thread | p50 ~105 ms |
-| Search, filter matching 10% | p50 ~27 ms |
-| Bulk insert (`insert_many`) | ~57k rows/s |
-| Reopen | 0.3 s |
+| Search (default threads) | p50 ~16 ms (was ~105 ms) |
+| Search, one thread | p50 ~28 ms |
+| Search, filter matching 10% | p50 ~4 ms |
+| Throughput, concurrent callers | ~60 QPS |
+| Index on disk | ~3.9 GB (vectors 3.1 GB + codes) |
 
 Approximate (ANN) indexes are 20–100× faster at this size and give up exact
 recall. Flats is built for collections up to a few hundred thousand vectors,
