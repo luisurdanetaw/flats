@@ -682,8 +682,9 @@ pub enum ReadExpect {
         /// Every row passing the filter: (projected values, model score,
         /// error bound on that score).
         candidates: Vec<(Vec<Lit>, f64, f64)>,
-        /// Where the key and the score sit in `labels`.
-        key_at: usize,
+        /// Where the key and the score sit in `labels` (the key may be
+        /// absent: see the `Op::Search` arm of the model).
+        key_at: Option<usize>,
         score_at: Option<usize>,
     },
 }
@@ -869,10 +870,11 @@ impl Model {
                     None => schema.scalars().map(|(_, c)| c.name.clone()).collect(),
                 };
                 let pk_name = &schema.cols[schema.pk()].name;
-                let key_at = labels
-                    .iter()
-                    .position(|l| l == pk_name)
-                    .expect("generator always returns the key");
+                // The generator always lists the key it knows of, but a CREATE
+                // that failed and was then re-made with another key (seed
+                // 4400024) leaves later SEARCHes naming the old one. Without
+                // the key, rows are matched by their values instead.
+                let key_at = labels.iter().position(|l| l == pk_name);
                 // Only a RETURNING list has a similarity item; a bare SEARCH's
                 // `score` label (if any) is a real column.
                 let ranked_score = returning.is_some();
@@ -1638,21 +1640,12 @@ fn check_search(expect: &ReadExpect, labels: &[String], got: &[Vec<Lit>]) -> Res
             candidates.len()
         ));
     }
-    let mut chosen = Vec::new();
-    for row in got {
-        let Some(at) = candidates
-            .iter()
-            .position(|(c, ..)| c[*key_at].same(&row[*key_at]))
-        else {
-            return Err(format!(
-                "returned {:?}, which does not pass the filter",
-                row[*key_at]
-            ));
-        };
-        if chosen.contains(&at) {
-            return Err(format!("returned {:?} twice", row[*key_at]));
-        }
-        let (want, s, tol) = &candidates[at];
+    // A row names itself by its key, or by all its values when it has none.
+    let name = |row: &[Lit]| match key_at {
+        Some(k) => format!("{:?}", row[*k]),
+        None => format!("{row:?}"),
+    };
+    let compare = |row: &[Lit], (want, s, tol): &(Vec<Lit>, f64, f64)| {
         for (i, (g, w)) in row.iter().zip(want).enumerate() {
             // Every `score` item is the similarity (it may be listed twice).
             if labels[i] == "score" && score_at.is_some() {
@@ -1661,17 +1654,47 @@ fn check_search(expect: &ReadExpect, labels: &[String], got: &[Vec<Lit>]) -> Res
                 };
                 if (g - s).abs() > *tol {
                     return Err(format!(
-                        "{:?} scored {g}, model says {s} (± {tol})",
-                        row[*key_at]
+                        "{} scored {g}, model says {s} (± {tol})",
+                        name(row)
                     ));
                 }
             } else if !g.same(w) {
                 return Err(format!(
-                    "{:?}: {} is {g:?}, model says {w:?}",
-                    row[*key_at], labels[i]
+                    "{}: {} is {g:?}, model says {w:?}",
+                    name(row),
+                    labels[i]
                 ));
             }
         }
+        Ok(())
+    };
+    let mut chosen = Vec::new();
+    for row in got {
+        let at = match key_at {
+            Some(k) => {
+                let Some(at) = candidates.iter().position(|(c, ..)| c[*k].same(&row[*k])) else {
+                    return Err(format!(
+                        "returned {}, which does not pass the filter",
+                        name(row)
+                    ));
+                };
+                if chosen.contains(&at) {
+                    return Err(format!("returned {} twice", name(row)));
+                }
+                compare(row, &candidates[at])?;
+                at
+            }
+            // Rows equal in every returned value (score within its error)
+            // are interchangeable, so the first one not yet taken will do.
+            None => (0..candidates.len())
+                .find(|i| !chosen.contains(i) && compare(row, &candidates[*i]).is_ok())
+                .ok_or_else(|| {
+                    format!(
+                        "returned {}, which matches no row passing the filter not already returned",
+                        name(row)
+                    )
+                })?,
+        };
         chosen.push(at);
     }
     for pair in chosen.windows(2) {
@@ -1690,8 +1713,9 @@ fn check_search(expect: &ReadExpect, labels: &[String], got: &[Vec<Lit>]) -> Res
     for (i, (row, s, tol)) in candidates.iter().enumerate() {
         if !chosen.contains(&i) && *s > lowest.0 + tol.max(lowest.1) {
             return Err(format!(
-                "{:?} (score {s}) was left out, but {} made the top {k}",
-                row[*key_at], lowest.0
+                "{} (score {s}) was left out, but {} made the top {k}",
+                name(row),
+                lowest.0
             ));
         }
     }

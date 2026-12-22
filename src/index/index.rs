@@ -295,6 +295,11 @@ impl FlatIndex {
             (Some(a), None) => (0, a),
             (None, Some(b)) => (1, b),
             (None, None) => {
+                // Too short to hold even slot 0's magic and version: there is
+                // nothing to diagnose, and reading them would run off the end.
+                if mmap.len() < SLOT0_OFFSET + F_VERSION + 4 {
+                    return Err(Error::CorruptHeader);
+                }
                 let magic = read_u32(&mmap, SLOT0_OFFSET + F_MAGIC);
                 if magic != MAGIC {
                     return Err(Error::BadMagic { got: magic });
@@ -954,6 +959,23 @@ mod tests {
             FlatIndex::open(&path),
             Err(Error::BadMagic { .. })
         ));
+    }
+
+    /// A file truncated below one header's magic and version is refused,
+    /// not read past its end (nightly fuzz, seed 5018113: a 1-byte file).
+    #[test]
+    fn open_rejects_a_file_too_short_for_a_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = temp_path(&dir, "short.bin");
+        for len in [0, 1, 4, 7] {
+            std::fs::write(&path, vec![0u8; len]).unwrap();
+            let got = FlatIndex::open(&path);
+            assert!(
+                matches!(got, Err(Error::CorruptHeader) | Err(Error::Io(_))),
+                "{len}-byte file: {:?}",
+                got.err()
+            );
+        }
     }
 
     // ---- vector_at --------------------------------------------------------
