@@ -629,7 +629,7 @@ impl Wal {
         let path = path.as_ref().to_path_buf();
 
         // 1. Recover: replay the surviving tail. Returns the next LSN to assign.
-        let next_lsn = recover(&path, &mut applier, skip_through)?;
+        let Recovered { next_lsn, valid_len } = recover(&path, &mut applier, skip_through)?;
 
         // 2. Open the log for appending. We keep the File for fsync; the batched
         //    frames are buffered in memory and written in one shot per batch.
@@ -643,6 +643,17 @@ impl Wal {
         // is acknowledged into it, or a power cut can take the file away.
         if !existed && let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
             File::open(dir)?.sync_all()?;
+        }
+
+        // Cut off whatever a crash left past the last valid frame BEFORE the
+        // first append. Recovery stops at that tear and always will, so a frame
+        // appended behind it would be acknowledged now and silently dropped by
+        // the next recovery — together with everything after it.
+        if let Some(valid_len) = valid_len
+            && file.metadata()?.len() > valid_len
+        {
+            file.set_len(valid_len)?;
+            file.sync_data()?;
         }
 
         // Fresh (or crash-emptied) file: stamp the header before any frame.
@@ -1090,9 +1101,20 @@ fn truncate_wal(file: &mut File, path: &Path, up_to: u64) -> io::Result<()> {
 // Recovery
 // ---------------------------------------------------------------------------
 
+/// What recovery found.
+struct Recovered {
+    /// The next LSN to assign.
+    next_lsn: u64,
+    /// Where the valid log ends: the file header plus every frame recovery
+    /// accepted. Anything past it is a torn or corrupt tail, which the log
+    /// must cut off before appending. `None` when there is no header yet
+    /// (absent or empty file), so nothing to cut.
+    valid_len: Option<u64>,
+}
+
 /// Replay the surviving WAL tail into `applier`, in LSN order, stopping at the
-/// first torn/corrupt frame. Returns the next LSN to assign (max seen + 1, or 0
-/// for an empty/absent log).
+/// first torn/corrupt frame. Returns the next LSN to assign (max seen + 1, or
+/// the resume floor for an empty/absent log) and where the valid log ends.
 ///
 /// Frames with `lsn <= skip_through` are already folded into the index's
 /// durable state (that's exactly what the checkpoint watermark means), so they
@@ -1107,7 +1129,7 @@ fn truncate_wal(file: &mut File, path: &Path, up_to: u64) -> io::Result<()> {
 /// on each frame's collection id. Never pass a global `max(last_lsn)` — that
 /// silently drops records for collections that haven't caught up. See
 /// `engine::Db::open`.
-fn recover<A: Apply>(path: &Path, applier: &mut A, skip_through: u64) -> io::Result<u64> {
+fn recover<A: Apply>(path: &Path, applier: &mut A, skip_through: u64) -> io::Result<Recovered> {
     // The LSN counter must never resume at or below the checkpoint watermark.
     // A checkpoint can truncate the WAL down to EMPTY (everything <= watermark
     // was folded into the index and dropped), so the surviving frames alone
@@ -1120,7 +1142,13 @@ fn recover<A: Apply>(path: &Path, applier: &mut A, skip_through: u64) -> io::Res
 
     let file = match File::open(path) {
         Ok(f) => f,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(resume_floor), // fresh db
+        // fresh db
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Ok(Recovered {
+                next_lsn: resume_floor,
+                valid_len: None,
+            });
+        }
         Err(e) => return Err(e),
     };
     let mut reader = BufReader::new(file);
@@ -1132,7 +1160,12 @@ fn recover<A: Apply>(path: &Path, applier: &mut A, skip_through: u64) -> io::Res
     match read_exact_or_eof(&mut reader, &mut file_header)? {
         // Zero bytes: created-then-crashed before the header landed. Nothing
         // was ever acked from it; treat as fresh (start() stamps the header).
-        ReadOutcome::Eof => return Ok(resume_floor),
+        ReadOutcome::Eof => {
+            return Ok(Recovered {
+                next_lsn: resume_floor,
+                valid_len: None,
+            });
+        }
         ReadOutcome::Torn => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -1160,6 +1193,7 @@ fn recover<A: Apply>(path: &Path, applier: &mut A, skip_through: u64) -> io::Res
     }
 
     let mut next_lsn = resume_floor;
+    let mut valid_len = WAL_HEADER_BYTES as u64;
 
     loop {
         // Read the fixed header. A short read here == clean EOF (no partial
@@ -1198,6 +1232,8 @@ fn recover<A: Apply>(path: &Path, applier: &mut A, skip_through: u64) -> io::Res
             break;
         }
 
+        valid_len += (HEADER_BYTES + len) as u64;
+
         // Ratchet the counter past every valid frame we see, even skipped ones,
         // so LSNs are never reused. `max` (not assignment) keeps the
         // `resume_floor` seed intact when surviving frames sit below it.
@@ -1212,7 +1248,10 @@ fn recover<A: Apply>(path: &Path, applier: &mut A, skip_through: u64) -> io::Res
         applier.apply(Lsn(lsn), &record)?; // same apply path as live writes
     }
 
-    Ok(next_lsn)
+    Ok(Recovered {
+        next_lsn,
+        valid_len: Some(valid_len),
+    })
 }
 
 /// The highest LSN of any valid frame in the log at `path` (0 if there is
@@ -2103,5 +2142,60 @@ mod tests {
         let next = wal.handle().append(insert(0, 2, &[3.0])).unwrap();
         assert_eq!(next.lsn.0, 3);
         wal.shutdown();
+    }
+
+    /// A frame acknowledged after recovering from a torn tail must survive
+    /// the NEXT recovery. If the tail is left in place, new frames land behind
+    /// it and that recovery stops at the tear — losing acknowledged writes
+    /// (nightly fuzz, kill -9: rows lost or resurrected after a second crash).
+    #[test]
+    fn a_write_after_a_torn_tail_survives_the_next_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wal.log");
+        {
+            let wal = Wal::start(&path, CollectingApplier::new(), 0).unwrap();
+            let h = wal.handle();
+            h.append(insert(0, 0, &[1.0])).unwrap();
+            drop(h);
+            wal.shutdown();
+        }
+        let good_len = std::fs::metadata(&path).unwrap().len();
+        // Every shape of tear a crash can leave: a partial header, a header
+        // promising bytes that never came, and a whole frame that fails its crc.
+        let tears: [Vec<u8>; 3] = [vec![0xAB; 5], {
+            let mut t = 999u32.to_le_bytes().to_vec();
+            t.extend_from_slice(&[0; 12]);
+            t.extend_from_slice(b"partial");
+            t
+        }, {
+            let mut t = 4u32.to_le_bytes().to_vec();
+            t.extend_from_slice(&0xDEADu32.to_le_bytes());
+            t.extend_from_slice(&2u64.to_le_bytes());
+            t.extend_from_slice(b"junk");
+            t
+        }];
+        for tear in tears {
+            {
+                use std::io::Write as _;
+                let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+                f.write_all(&tear).unwrap();
+                f.sync_all().unwrap();
+            }
+            let before = CollectingApplier::new();
+            let wal = Wal::start(&path, before.clone(), 0).unwrap();
+            let n = before.snapshot().len();
+            wal.handle().append(insert(0, n as u64, &[2.0])).unwrap();
+            wal.shutdown();
+
+            let after = CollectingApplier::new();
+            Wal::start(&path, after.clone(), 0).unwrap().shutdown();
+            assert_eq!(
+                after.snapshot().len(),
+                n + 1,
+                "the frame written after a {}-byte tear was lost",
+                tear.len()
+            );
+        }
+        assert!(std::fs::metadata(&path).unwrap().len() > good_len);
     }
 }

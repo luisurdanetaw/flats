@@ -57,6 +57,10 @@ follow [docs/versioning.md](docs/versioning.md).
     last);
   - a failed or torn WAL write could bring a refused write back on restart,
     or hide every later acknowledged write (the log is now cut back);
+  - after a crash that tore the WAL's last frame, writes acknowledged after
+    recovery were lost (and rows deleted since came back) at the next crash:
+    new frames landed behind the tear, where recovery stops (recovery now
+    cuts the log back to its last valid frame);
   - a kill during CREATE COLLECTION could leave the database unable to open
     (the vector index is now created atomically).
 - **Power loss** (from the sync-order check): the database directory,
@@ -67,7 +71,8 @@ follow [docs/versioning.md](docs/versioning.md).
     (the files are now made before it is logged);
   - two concurrent bulk inserts could insert the same primary key.
 - **Hostile input:** deeply nested or very long predicates crashed the
-  process.
+  process; so did opening a database whose vector index was truncated to
+  under 8 bytes.
 - **Silent failures:** background checkpoint and compaction failures were
   dropped; they are now reported.
 
