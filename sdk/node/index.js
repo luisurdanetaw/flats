@@ -434,7 +434,11 @@ class AsyncRowIterator {
   _release() {
     const cursor = this._cursor;
     this._cursor = null;
-    if (cursor) native.cursorFree(cursor);
+    if (!cursor) return;
+    const free = () => native.cursorFree(cursor);
+    // Not under a read: the pool thread is still using the cursor.
+    if (this._pending) this._pending.then(free, free);
+    else free();
   }
 
   async next() {
@@ -447,6 +451,7 @@ class AsyncRowIterator {
         this._pending = callAsync(native.cursorNextAsync, this._cursor, this._chunkRows);
         try {
           const [, rows] = await this._pending;
+          if (this._cursor === null) continue; // closed meanwhile
           this._buffer = rows;
           this._at = 0;
           if (rows.length === 0) this._release();

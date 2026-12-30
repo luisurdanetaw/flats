@@ -7,9 +7,6 @@ closed under them. Whatever the timing:
 * an insert that returned is there after reopening, and one that raised is not;
 * a cursor opened before the close still reads every row of its snapshot.
 
-One test is off: it crashes the process, a bug not fixed yet.
-``FLATS_STRESS_KNOWN=1`` runs it.
-
 ``FLATS_STRESS_ROUNDS`` sets the rounds (default 10) and
 ``FLATS_STRESS_SEED`` the first seed. Threads don't replay exactly from a seed,
 so a failure may need several rounds to come back.
@@ -186,10 +183,6 @@ class TestLifecycleStress(unittest.TestCase):
                 asyncio.run(one(seed, log))
                 self.check(log, seed)
 
-    @unittest.skipUnless(
-        os.environ.get("FLATS_STRESS_KNOWN"),
-        "known bug: closing a cursor frees it while a cancelled read still uses it, and the process crashes",
-    )
     def test_closing_a_cursor_whose_read_was_cancelled(self):
         # What `async with` does when the read inside it times out.
         async def main():
@@ -203,6 +196,32 @@ class TestLifecycleStress(unittest.TestCase):
                     read = asyncio.ensure_future(cursor.__anext__())  # the second chunk
                     await asyncio.sleep(i % 5 / 2000)
                     read.cancel()
+            await db.close()
+
+        asyncio.run(main())
+
+    def test_a_cancelled_read_loses_no_rows(self):
+        async def main():
+            db = await flats.aio.open(self.path)
+            await db.execute(SCHEMA)
+            await db.insert("t", [row(k) for k in range(20_000)])
+            for i in range(20):
+                cancelled, seen = 0, []
+                cursor = await db.query("SELECT id FROM t;", chunk_rows=2_000)
+                while True:
+                    read = asyncio.ensure_future(cursor.__anext__())
+                    if len(seen) % 2_000 == 0 and cancelled < 50:
+                        await asyncio.sleep(i % 5 / 5000)
+                        if read.cancel():
+                            cancelled += 1
+                            await asyncio.wait([read])
+                            continue
+                    try:
+                        seen.append((await read)[0])
+                    except StopAsyncIteration:
+                        break
+                self.assertEqual(sorted(seen), list(range(20_000)))
+                self.assertGreater(cancelled, 0)
             await db.close()
 
         asyncio.run(main())

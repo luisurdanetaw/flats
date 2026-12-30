@@ -9,10 +9,9 @@
 //     is not;
 //   - an iterator opened before the close still reads its whole snapshot.
 //
-// One test is off: it crashes the process, a bug not fixed yet.
-// FLATS_STRESS_KNOWN=1 runs it. FLATS_STRESS_ROUNDS sets the rounds (default
-// 10), FLATS_STRESS_SEED the first seed. Timing doesn't replay from a seed, so
-// a failure may need several rounds to come back.
+// FLATS_STRESS_ROUNDS sets the rounds (default 10), FLATS_STRESS_SEED the first
+// seed. Timing doesn't replay from a seed, so a failure may need several rounds
+// to come back.
 
 const { test, describe } = require('node:test');
 const assert = require('node:assert/strict');
@@ -199,24 +198,21 @@ describe('lifecycle under stress', { timeout: 120_000 + ROUNDS * 10_000 }, () =>
     }
   });
 
-  test(
-    'closing an iterator while it reads',
-    { skip: !process.env.FLATS_STRESS_KNOWN && 'known bug: close() frees the cursor under the read, and the process crashes' },
-    async () => {
-      await inDirectory(async (dbPath) => {
-        const db = await flats.open(dbPath);
-        await db.execute(SCHEMA);
-        await db.insert('t', Array.from({ length: 20_000 }, (_, i) => row(i)));
-        for (let i = 0; i < 100; i++) {
-          const it = await db.query('SELECT id, n FROM t;', [], { chunkRows: 10_000 });
-          for (let r = 0; r < 10_000; r++) await it.next();
-          const read = it.next().catch((e) => e); // the second chunk
-          if (i % 2) await turn();
-          it.close();
-          await read;
-        }
-        await db.close();
-      });
-    },
-  );
+  test('closing an iterator while it reads', async () => {
+    await inDirectory(async (dbPath) => {
+      const db = await flats.open(dbPath);
+      await db.execute(SCHEMA);
+      await db.insert('t', Array.from({ length: 20_000 }, (_, i) => row(i)));
+      for (let i = 0; i < 100; i++) {
+        const it = await db.query('SELECT id, n FROM t;', [], { chunkRows: 10_000 });
+        for (let r = 0; r < 10_000; r++) await it.next();
+        const read = it.next(); // the second chunk
+        if (i % 2) await turn();
+        it.close();
+        assert.deepEqual(await read, { value: undefined, done: true });
+        assert.deepEqual(await it.next(), { value: undefined, done: true });
+      }
+      await db.close();
+    });
+  });
 });

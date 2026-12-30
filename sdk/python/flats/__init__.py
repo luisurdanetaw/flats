@@ -301,6 +301,12 @@ class Cursor:
 
     def __init__(self, handle, chunk_rows):
         self._cur = handle
+        # flats.aio reads on a worker thread and closes from the event loop's.
+        # The C cursor must not be used by two threads at once, nor freed under
+        # a read: a close during one leaves the freeing to it.
+        self._idle = threading.Condition()
+        self._reading = False
+        self._closed = False
         self._chunk_rows = chunk_rows
         self._buffer = []
         self._at = 0
@@ -310,29 +316,48 @@ class Cursor:
         self.columns = self._columns
 
     def _fill(self):
-        res = ctypes.POINTER(_Result)()
-        _check(_lib.flats_cursor_next(self._cur, self._chunk_rows, ctypes.byref(res)))
+        with self._idle:
+            self._idle.wait_for(lambda: not self._reading)
+            if self._closed:
+                return
+            self._reading = True
+        rows = []
         try:
-            columns, rows = _columns_and_rows(res)
+            res = ctypes.POINTER(_Result)()
+            _check(_lib.flats_cursor_next(self._cur, self._chunk_rows, ctypes.byref(res)))
+            try:
+                columns, rows = _columns_and_rows(res)
+            finally:
+                _lib.flats_result_free(res)
+            self._columns = tuple(columns)
         finally:
-            _lib.flats_result_free(res)
-        self._columns = tuple(columns)
-        self._buffer, self._at = rows, 0
+            with self._idle:
+                self._reading = False
+                closed = self._closed
+                if not closed:
+                    self._buffer, self._at = rows, 0
+                self._idle.notify_all()
+            if closed:
+                self._release()
         if not rows:
             self._release()
 
     @property
     def closed(self):
-        return self._cur is None
+        return self._closed
 
     def close(self):
-        """Release the cursor. Idempotent; iteration then simply ends."""
-        self._buffer, self._at = [], 0
+        """Release the cursor. Idempotent; iteration then simply ends. Never
+        waits: a read running on another thread releases it when done."""
         self._release()
+        self._buffer, self._at = [], 0
 
     def _release(self):
-        cur, self._cur = self._cur, None
-        self._done = True
+        with self._idle:
+            self._closed = self._done = True
+            if self._reading:
+                return
+            cur, self._cur = self._cur, None
         if cur:
             _lib.flats_cursor_free(cur)
 
