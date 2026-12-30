@@ -196,6 +196,7 @@ def _declare(lib):
         "flats_batch_text": (c_int, [batch_p, c_char_p, ctypes.c_char_p, c_size]),
         "flats_batch_end_row": (c_int, [batch_p]),
         "flats_batch_len": (c_size, [batch_p]),
+        "flats_batch_column_type": (c_int, [batch_p, c_char_p]),
         "flats_batch_commit": (c_int, [batch_p, size_p]),
         "flats_batch_upsert": (c_int, [batch_p, size_p]),
         "flats_collections": (c_int, [db_p, ctypes.POINTER(res_p)]),
@@ -711,11 +712,15 @@ class Database:
             raise TypeError(f"each row must be a mapping, not {type(row).__name__}")
         lib = _lib
         for column, value in row.items():
+            name = _utf8(column, "column name")
             if _is_vector(value):
+                # The C call takes no name for the vector, so a misspelled one
+                # would otherwise be accepted.
+                if lib.flats_batch_column_type(batch, name) != _VECTOR:
+                    raise InvalidArgumentError(f"column {column!r} does not take a vector")
                 buf = _float32_buffer(value)
                 _check(lib.flats_batch_vector(batch, buf, len(buf)))
                 continue
-            name = _utf8(column, "column name")
             if isinstance(value, bool):
                 raise InvalidArgumentError(f"column {column!r}: bool is not a V-SQL value")
             if isinstance(value, int):

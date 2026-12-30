@@ -44,7 +44,7 @@ fn param(p: &Param) -> Value {
 
 /// What a language with one number type can't pass as a FLOAT: Node sends a
 /// whole number as an INT. That only matters where the statement must be
-/// refused for its type, and for -0.0 (a known bug, see `cases.txt`).
+/// refused for its type, and for -0.0, which loses its sign.
 fn ambiguous(p: &Param, refused: bool) -> bool {
     matches!(p, Param::Float(f) if f.fract() == 0.0 && (refused || (*f == 0.0 && f.is_sign_negative())))
 }

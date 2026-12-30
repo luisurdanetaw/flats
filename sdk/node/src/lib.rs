@@ -831,7 +831,7 @@ unsafe fn get_params(env: napi_env, v: napi_value) -> Js<Vec<OwnedParam>> {
                     }
                     OwnedParam::Int(n)
                 }
-                NAPI_STRING => OwnedParam::Text(get_cstring(env, el, "parameter")?.into_bytes()),
+                NAPI_STRING => OwnedParam::Text(get_string(env, el, "parameter")?.into_bytes()),
                 NAPI_OBJECT => match get_vector(env, el) {
                     Ok(vector) => OwnedParam::Vector(vector),
                     Err(_) => return Err(bad()),
@@ -1040,7 +1040,7 @@ unsafe extern "C" fn js_batch_set(env: napi_env, info: napi_callback_info) -> na
                     check(flats_batch_vector(batch, v.as_ptr(), v.len()))?;
                 }
                 NAPI_STRING => {
-                    let s = get_cstring(env, value, "value")?;
+                    let s = get_string(env, value, "value")?;
                     let bytes = s.as_bytes();
                     check(flats_batch_text(
                         batch,

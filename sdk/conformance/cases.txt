@@ -96,7 +96,7 @@ exec	SELECT f FROM t;
 |	f:0.1
 
 case	negative zero keeps its sign as a parameter
-known	node	it is sent as the INT 0
+skip	node	a whole number is an INT there: sent as a FLOAT, -0 would be refused by INT columns
 exec	CREATE COLLECTION t (id INT PRIMARY KEY, vector VECTOR(1), f FLOAT) WITH (capacity = 100);
 =	ok
 exec	INSERT INTO t (id, vector, f) VALUES (1, [1], ?);	f:-0.0
@@ -199,7 +199,6 @@ exec	SELECT id FROM t WHERE id = ?;	t:日本語
 |	t:日本語
 
 case	a NUL inside text is kept in a batch
-known	node	it refuses the text
 exec	CREATE COLLECTION t (id INT PRIMARY KEY, vector VECTOR(1), s TEXT) WITH (capacity = 100);
 =	ok
 insert	t	id	vector	s
@@ -210,7 +209,6 @@ exec	SELECT s FROM t;
 |	t:a\0b
 
 case	a NUL inside text is kept as a parameter
-known	node	it refuses the text
 exec	CREATE COLLECTION t (id INT PRIMARY KEY, vector VECTOR(1), s TEXT) WITH (capacity = 100);
 =	ok
 exec	INSERT INTO t (id, vector, s) VALUES (1, [1], ?);	t:a\0b
@@ -374,7 +372,6 @@ insert	t	id	vector	nope
 
 case	a vector under the wrong column name is refused
 skip	c	flats_batch_vector takes no column name
-known	python	it is accepted as the vector column
 exec	CREATE COLLECTION t (id TEXT PRIMARY KEY, vector VECTOR(1)) WITH (capacity = 100);
 =	ok
 insert	t	id	typo
