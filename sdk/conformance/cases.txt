@@ -52,7 +52,6 @@ exec	SELECT n FROM t WHERE n = ? OR n = ?;	i:9223372036854775807	i:9007199254740
 |	i:9007199254740993
 
 case	an integer too big for 64 bits is refused in a batch
-known	python	it wraps around: 2^64 + 7 is stored as 7
 exec	CREATE COLLECTION t (id INT PRIMARY KEY, vector VECTOR(1)) WITH (capacity = 100);
 =	ok
 insert	t	id	vector
@@ -60,7 +59,6 @@ insert	t	id	vector
 =	error	invalid
 
 case	an integer too big for 64 bits is refused as a parameter
-known	python	it wraps around, as in a batch
 exec	CREATE COLLECTION t (id INT PRIMARY KEY, vector VECTOR(1)) WITH (capacity = 100);
 =	ok
 exec	SELECT id FROM t WHERE id = ?;	i:9223372036854775808
@@ -153,10 +151,6 @@ exec	SELECT id FROM t;
 =	rows	id
 
 case	an infinite FLOAT is refused in a batch
-known	c	flats_batch_float checks only for NaN
-known	python	flats_batch_float checks only for NaN
-known	node	flats_batch_float checks only for NaN
-known	java	flats_batch_float checks only for NaN
 exec	CREATE COLLECTION t (id INT PRIMARY KEY, vector VECTOR(1), f FLOAT) WITH (capacity = 100);
 =	ok
 insert	t	id	vector	f
@@ -226,7 +220,6 @@ exec	SELECT s FROM t WHERE s = ?;	t:a\0b
 |	t:a\0b
 
 case	text that is not Unicode is refused in a batch
-known	node	it stores U+FFFD in place of the lone surrogate
 exec	CREATE COLLECTION t (id INT PRIMARY KEY, vector VECTOR(1), s TEXT) WITH (capacity = 100);
 =	ok
 insert	t	id	vector	s
@@ -234,7 +227,6 @@ insert	t	id	vector	s
 =	error	invalid
 
 case	text that is not Unicode is refused as a parameter
-known	node	it sends U+FFFD in place of the lone surrogate
 exec	CREATE COLLECTION t (id INT PRIMARY KEY, vector VECTOR(1), s TEXT) WITH (capacity = 100);
 =	ok
 exec	SELECT id FROM t WHERE s = ?;	t:x\u{d800}y
@@ -316,7 +308,6 @@ exec	SELECT id FROM t;
 
 case	a NUL in a statement is refused
 skip	c	a C string ends at its NUL
-known	python	the statement is cut short at the NUL and run
 exec	CREATE COLLECTION t (id INT PRIMARY KEY, vector VECTOR(1)) WITH (capacity = 100);
 =	ok
 exec	SELECT id FROM t;\0 garbage

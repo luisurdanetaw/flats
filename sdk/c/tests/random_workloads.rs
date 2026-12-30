@@ -73,8 +73,7 @@ fn filter(coll: &str, pred: &Pred, rng: &mut Rng, refused: bool) -> (String, Vec
 }
 
 /// Can a batch carry this INSERT? A row is a map, so no column twice. The C
-/// call for a vector takes no column name, so C can't refuse a wrong one. And
-/// an infinity gets through a batch (a known bug, see `cases.txt`).
+/// call for a vector takes no column name, so C can't refuse a wrong one.
 fn fits_a_batch(model: &Model, coll: &str, cols: &[String], rows: &[Vec<Lit>]) -> bool {
     let mut names = cols.to_vec();
     names.sort();
@@ -90,7 +89,6 @@ fn fits_a_batch(model: &Model, coll: &str, cols: &[String], rows: &[Vec<Lit>]) -
             .iter()
             .flat_map(|row| cols.iter().zip(row))
             .all(|(col, v)| match v {
-                Lit::BadFloat(f) => !f.is_infinite(),
                 Lit::Vector(_) => takes_a_vector(col),
                 _ => true,
             })

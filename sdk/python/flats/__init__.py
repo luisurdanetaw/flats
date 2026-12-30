@@ -222,7 +222,16 @@ def _check(rc):
 def _utf8(s, what):
     if not isinstance(s, str):
         raise TypeError(f"{what} must be str, not {type(s).__name__}")
+    if "\0" in s:  # C would read only what comes before it
+        raise InvalidArgumentError(f"{what} holds a NUL")
     return s.encode("utf-8")
+
+
+def _int64(value, what):
+    """``value``, checked: ctypes would keep the low 64 bits of a larger one."""
+    if not -(2**63) <= value < 2**63:
+        raise InvalidArgumentError(f"{what}: {value} does not fit in 64 bits")
+    return value
 
 
 def version():
@@ -422,7 +431,7 @@ def _params(values):
         if isinstance(v, bool) or v is None:
             raise InvalidArgumentError(f"parameter {i}: {v!r} is not a V-SQL value")
         if isinstance(v, int):
-            p.type, p.int_value = _INT, v
+            p.type, p.int_value = _INT, _int64(v, f"parameter {i}")
         elif isinstance(v, float):
             p.type, p.float_value = _FLOAT, v
         elif isinstance(v, str):
@@ -710,7 +719,7 @@ class Database:
             if isinstance(value, bool):
                 raise InvalidArgumentError(f"column {column!r}: bool is not a V-SQL value")
             if isinstance(value, int):
-                _check(lib.flats_batch_int(batch, name, value))
+                _check(lib.flats_batch_int(batch, name, _int64(value, f"column {column!r}")))
             elif isinstance(value, float):
                 _check(lib.flats_batch_float(batch, name, value))
             elif isinstance(value, str):
