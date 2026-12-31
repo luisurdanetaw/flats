@@ -759,7 +759,7 @@ fn take(res: *mut flats_result) -> Outcome {
                 FLATS_TYPE_INT => Value::Int(flats_result_int(res, r, c).into()),
                 FLATS_TYPE_FLOAT => Value::Float(flats_result_float(res, r, c)),
                 FLATS_TYPE_TEXT => {
-                    let p = flats_result_text(res, r, c, &mut len) as *const u8;
+                    let p = flats_result_text(res, r, c, &mut len).cast::<u8>();
                     Value::Text(std::slice::from_raw_parts(p, len).to_vec())
                 }
                 FLATS_TYPE_VECTOR => {
