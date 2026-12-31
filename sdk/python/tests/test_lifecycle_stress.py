@@ -190,6 +190,7 @@ class TestLifecycleStress(unittest.TestCase):
             await db.execute(SCHEMA)
             await db.insert("t", [row(k) for k in range(20_000)])
             for i in range(200):
+                self.arm()
                 async with await db.query("SELECT id, n FROM t;", chunk_rows=10_000) as cursor:
                     for _ in range(10_000):
                         await cursor.__anext__()
@@ -206,11 +207,15 @@ class TestLifecycleStress(unittest.TestCase):
             await db.execute(SCHEMA)
             await db.insert("t", [row(k) for k in range(20_000)])
             for i in range(20):
+                self.arm()
                 cancelled, seen = 0, []
                 cursor = await db.query("SELECT id FROM t;", chunk_rows=2_000)
                 while True:
-                    read = asyncio.ensure_future(cursor.__anext__())
+                    read = cursor.__anext__()
+                    # A task only where a chunk is loaded: one per row is
+                    # 800,000 turns of the event loop, minutes on a slow Mac.
                     if len(seen) % 2_000 == 0 and cancelled < 50:
+                        read = asyncio.ensure_future(read)
                         await asyncio.sleep(i % 5 / 5000)
                         if read.cancel():
                             cancelled += 1
