@@ -378,9 +378,10 @@ Everything random prints its seed, and the seed replays the workload.
 ## 12. Benchmark: Flats and pgvector
 
 pgvector is what most people already use, so it's the comparison that matters.
-**In short: pgvector is faster and handles far more traffic without a filter,
-and misses some results. Flats never misses one, and wins with a filter that
-keeps about 1% of the rows.**
+**In short: exact against exact, Flats is about 70 times faster. Against
+pgvector's approximate index, pgvector is faster and handles far more traffic
+without a filter, but misses some results; Flats never misses one, and wins with
+a filter that keeps about 1% of the rows.**
 
 **The setup.** 300,000 real embeddings (arXiv titles, 768 dimensions), 200
 held-out queries, top 10, everything in memory. Same machine for both (Ryzen 7
@@ -420,6 +421,18 @@ recall = how many of the true top 10 came back
 | Load 300,000 rows | 8 s | 9 s |
 | Build the index | none | 76 s, on 8 cores |
 | Disk | 1.2 GB | 2.5 GB (half is the HNSW index) |
+
+**Exact against exact**, the like-for-like comparison (one client, median):
+
+| rows the filter keeps | Flats | pgvector, no HNSW | |
+|---|---|---|---|
+| all | 5–6 ms | 400 ms | Flats ~70x faster |
+| 10% | 3.7 ms | 83 ms | ~22x |
+| 1% | 1.4 ms | 11 ms | ~8x |
+| 0.1% | 0.9 ms | 0.9 ms | a tie |
+
+Flats reads 4-bit codes, an eighth of the bytes, on several cores. PostgreSQL
+reads every full vector, here with its default number of parallel workers.
 
 **Why it comes out this way**
 
