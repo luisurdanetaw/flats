@@ -428,6 +428,7 @@ def _params(values):
     arr = (_Param * len(values))()
     keep = []
     for i, v in enumerate(values):
+        v = _plain(v)
         p = arr[i]
         if isinstance(v, bool) or v is None:
             raise InvalidArgumentError(f"parameter {i}: {v!r} is not a V-SQL value")
@@ -462,9 +463,19 @@ def _float32_buffer(value):
 
 
 def _is_vector(value):
+    if hasattr(value, "__array_interface__"):  # NumPy, without importing it
+        return getattr(value, "ndim", None) == 1
     return isinstance(value, (Sequence, memoryview)) and not isinstance(
         value, (str, bytes, bytearray)
     ) or hasattr(value, "typecode")
+
+
+def _plain(value):
+    """A NumPy scalar (``np.int64``, ``np.float32``) as the Python value it
+    holds; anything else as it is."""
+    if hasattr(value, "__array_interface__") and getattr(value, "ndim", None) == 0:
+        return value.item()
+    return value
 
 
 # ---------------------------------------------------------------------------
@@ -712,6 +723,7 @@ class Database:
             raise TypeError(f"each row must be a mapping, not {type(row).__name__}")
         lib = _lib
         for column, value in row.items():
+            value = _plain(value)
             name = _utf8(column, "column name")
             if _is_vector(value):
                 # The C call takes no name for the vector, so a misspelled one
