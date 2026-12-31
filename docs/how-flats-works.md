@@ -448,13 +448,33 @@ reads every full vector, here with its default number of parallel workers.
 - Flats runs inside the client and pgvector is reached over a local socket, as each would be used.
 - HNSW was built with its default settings. A slower build gives better recall.
 
+**Throughput, with SQLite too.** 100,000 of the same rows, operations per
+second at the best of 1, 8 and 32 clients. Every write waits for the disk.
+SQLite uses the sqlite-vec extension, which is exact.
+
+| operation | Flats | SQLite | pgvector, exact | pgvector, HNSW (98% recall) |
+|---|---|---|---|---|
+| search | 820–860 | 40–90 | 50 | **2,800** |
+| search, filter keeps 1% | **8,100** | 70 | 3,600 | 3,800 |
+| get a row by key | 310,000 | **1,200,000** | 49,000 | 50,000 |
+| insert one row, 1 client | 430–460 | 1,000 | **1,100** | 270 |
+| insert one row, 32 clients | 3,300 | 1,000 | **13,700** | 1,900 |
+| bulk load, rows | **42,000–46,000** | 12,000 | 42,000 | 32,000, then 59 s to index |
+
+- **Search:** Flats beats both exact systems by about 10 times or more. HNSW beats Flats by about 3 times and misses 2% of the results.
+- **Get by key:** Flats and SQLite are function calls; PostgreSQL is a round trip to another process.
+- **Single inserts are Flats' weak spot.** Each commit makes the log file longer, so the disk must also record its new size: about 1.5 ms here, against 0.6 ms for overwriting space that already exists. PostgreSQL and SQLite can reuse their log files. Commits that arrive together share one sync, which is why more clients help.
+- **Reading while writing:** with 8 searching and 8 inserting, Flats does about 710 searches and 330–350 inserts a second. HNSW does 1,400 and 800.
+- **Fairness:** SQLite and PostgreSQL got one process per client; Flats got threads in a Python without the global lock. sqlite-vec was built with its AVX code on, and tried with other settings. A plain SQLite table with an index on the filter column might do better on the 1% row.
+
 **When to pick which.** Choose pgvector for heavy traffic, millions of rows, or
 data that already lives in PostgreSQL. Choose Flats for an embedded database,
 when a missed result matters, or for selective filters on up to a few hundred
 thousand rows.
 
-To rerun it: `benches/vs_pgvector.py` has the steps at the top. It checks every
-answer against a separate exact search in NumPy.
+To rerun it: `benches/vs_pgvector.py` has the steps at the top, and checks every
+answer against a separate exact search in NumPy. `benches/throughput.py` does the
+throughput table.
 
 ---
 
