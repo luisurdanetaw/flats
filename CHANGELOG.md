@@ -7,6 +7,7 @@ follow [docs/versioning.md](docs/versioning.md).
 
 ### Added
 
+- **License**: Apache-2.0.
 - **SDKs**:
   - a C ABI (`sdk/c`, `flats.h`);
   - Python over ctypes (`sdk/python`), with an asyncio API (`flats.aio`),

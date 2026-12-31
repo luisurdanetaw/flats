@@ -17,8 +17,7 @@ repository = "https://github.com/luisurdanetaw/flats"
 readme = "README.md"
 keywords = ["vector", "database", "embeddings", "similarity-search", "embedded"]
 categories = ["database-implementations", "data-structures"]
-# NOT SET YET: `license` (or `license-file`). crates.io refuses a publish
-# without one, and choosing it is the code owner's call.
+license = "Apache-2.0"
 # The language bindings are workspace members with their own packaging.
 exclude = ["sdk/", ".github/", ".idea/", "fuzz/", "scripts/"]
 

@@ -176,3 +176,8 @@ python3 -m unittest discover -s sdk/python/tests -t sdk/python
 node --test sdk/node/test/
 mvn -f sdk/java/pom.xml test
 ```
+
+## License
+
+[Apache-2.0](LICENSE). Flats was created by Luis Urdaneta; if you redistribute
+it, keep the [NOTICE](NOTICE) file.

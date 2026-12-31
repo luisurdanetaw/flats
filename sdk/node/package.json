@@ -4,13 +4,13 @@
   "description": "Flats — a tiny embeddable vector database. Node.js bindings (N-API, no dependencies).",
   "main": "index.js",
   "types": "index.d.ts",
-  "files": ["index.js", "index.d.ts", "flats.node", "prebuilds/", "README.md"],
+  "files": ["index.js", "index.d.ts", "flats.node", "prebuilds/", "README.md", "LICENSE", "NOTICE"],
   "engines": { "node": ">=18" },
   "scripts": {
     "build": "cargo build --release -p flats-node",
     "prebuild": "scripts/prebuild.sh",
     "test": "node --test test/"
   },
-  "license": "UNLICENSED",
+  "license": "Apache-2.0",
   "private": true
 }

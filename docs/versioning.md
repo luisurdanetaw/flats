@@ -62,5 +62,4 @@ does. From 1.0 on, only a major bump breaks anything below.
    manylinux image.
 4. **Node:** `sdk/node/scripts/prebuild.sh` on each platform, then
    `npm pack`.
-5. **Rust:** `cargo publish -p flats`. This needs a `license` in
-   `Cargo.toml`.
+5. **Rust:** `cargo publish -p flats`.

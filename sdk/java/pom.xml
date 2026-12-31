@@ -4,9 +4,6 @@
 
   The jar bundles the library in target/release for the machine it is built on,
   so build that first (or run build_jar.sh, which does both).
-
-  The license is not set yet: that is the code owner's decision, and Maven
-  Central will refuse an upload without one.
 -->
 <project xmlns="http://maven.apache.org/POM/4.0.0"
          xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
@@ -21,6 +18,18 @@
   <name>Flats</name>
   <description>Exact vector search with metadata filters, embedded in your process.</description>
   <url>https://github.com/luisurdanetaw/flats</url>
+  <licenses>
+    <license>
+      <name>Apache-2.0</name>
+      <url>https://www.apache.org/licenses/LICENSE-2.0.txt</url>
+    </license>
+  </licenses>
+  <developers>
+    <developer>
+      <name>Luis Urdaneta</name>
+      <url>https://github.com/luisurdanetaw</url>
+    </developer>
+  </developers>
 
   <properties>
     <maven.compiler.release>24</maven.compiler.release>
@@ -61,6 +70,14 @@
 
   <build>
     <resources>
+      <resource>
+        <directory>${project.basedir}/../..</directory>
+        <includes>
+          <include>LICENSE</include>
+          <include>NOTICE</include>
+        </includes>
+        <targetPath>META-INF</targetPath>
+      </resource>
       <resource>
         <directory>${flats.libdir}</directory>
         <includes>

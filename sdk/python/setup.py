@@ -3,9 +3,6 @@
 The package is pure Python over a bundled shared library, so the wheel must
 be tagged for the platform the library was built for (it is not a "pure"
 wheel). `build_wheel.sh` builds the library and then this.
-
-The license is not set yet: that is the code owner's decision, and an index
-will refuse an upload without one.
 """
 
 from setuptools import setup
@@ -39,6 +36,10 @@ setup(
     description="Exact vector search with metadata filters, embedded in your process.",
     long_description=open("README.md", encoding="utf-8").read(),
     long_description_content_type="text/markdown",
+    author="Luis Urdaneta",
+    url="https://github.com/luisurdanetaw/flats",
+    license="Apache-2.0",
+    license_files=["LICENSE", "NOTICE"],
     python_requires=">=3.8",
     packages=["flats"],
     package_data={"flats": ["libflats_c.so", "libflats_c.dylib", "flats_c.dll", "py.typed", "*.pyi"]},
