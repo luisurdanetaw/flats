@@ -3206,8 +3206,9 @@ impl Db {
             // caller error.
             return Ok(());
         };
-        let live = coll.live.resolve();
-        if !coll.meta.lookup_eq(key, value, &live)?.is_empty() {
+        // Asked of the key's own rows. Resolving a liveness snapshot here would
+        // rebuild it after every commit, making each insert cost O(rows).
+        if coll.meta.is_key_taken(key, value)? {
             return Err(Error::DuplicateKey {
                 column: Self::key_name(&coll.config.schema, key),
                 value: render_key(value),
@@ -5822,6 +5823,35 @@ mod tests {
         );
         assert!(live.cached().is_none(), "nothing should be cached");
 
+        db.close().unwrap();
+    }
+
+    /// The same gate for a KEYED collection, whose inserts also check the key.
+    /// That check once resolved a snapshot per insert, so 400k rows in, one
+    /// insert cost the rebuild of a 400k-row liveness set.
+    #[test]
+    fn keyed_writes_materialize_nothing() {
+        let rows = write_only_rows();
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(dir.path(), &[cfg_keyed(0, 2, 2 * rows + 8)], manual_opts()).unwrap();
+        let live = live_handle(&db, 0);
+        let row = |k: usize| vec![(0, Value::Int(k as i64))];
+
+        for k in 0..rows {
+            db.insert(0, &[k as f32, 0.0], row(k)).unwrap();
+        }
+        let v = [0.5, 0.0];
+        db.insert_many(0, (rows..rows + 20).map(|k| (v.to_vec(), row(k))).collect())
+            .unwrap();
+        // The check still answers from the rows that are live right now.
+        let taken = db.insert(0, &v, row(1));
+        assert!(matches!(taken, Err(Error::DuplicateKey { .. })), "{taken:?}");
+        db.delete(0, 1).unwrap();
+        db.insert(0, &v, row(1)).unwrap();
+        let taken = db.insert(0, &v, row(1));
+        assert!(matches!(taken, Err(Error::DuplicateKey { .. })), "{taken:?}");
+
+        assert_eq!(live.materializations(), 0, "a keyed write built a snapshot");
         db.close().unwrap();
     }
 }
