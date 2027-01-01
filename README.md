@@ -5,8 +5,9 @@ A tiny, embeddable vector database. Exact (brute-force) similarity search over
 roaring bitmaps, and V-SQL — a small SQL dialect — to drive it. A library, not
 a server: open a directory and query it from the same process. CPU only.
 
-- **Exact results.** Every search scans every live vector with a SIMD dot
-  product (AVX2 or NEON, with a scalar fallback). Recall is 1.0.
+- **Exact results.** Every search checks every live row, with SIMD kernels
+  (AVX2, AVX-512 or NEON, with a scalar fallback). At most one search in a
+  trillion can miss a row, and strict mode rules even that out.
 - **Parameterized queries.** Values go in as `?` parameters, never as SQL
   text, so injection is impossible, and query vectors travel as binary.
 - **Filters that keep `k`.** `WHERE` runs *before* ranking, so `TOP 10 … WHERE

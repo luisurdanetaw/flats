@@ -300,7 +300,8 @@ they're synchronous there as well: neither has to wait for anything.
 
 `new flats.Database(path)` is synchronous, like `better-sqlite3`: each call
 holds the event loop until it returns. That's fine for scripts and CLIs, but
-a search over a million vectors takes about 100 ms. In a server, use the
+a search over a million vectors takes several milliseconds, and a large
+insert far longer. In a server, use the
 Promise API instead. Every call runs on libuv's thread pool, so the event
 loop keeps serving requests while Flats works:
 
