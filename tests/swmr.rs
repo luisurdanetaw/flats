@@ -307,25 +307,26 @@ fn parallel_search_scales_with_threads() {
     let cores = readers();
     let dur = Duration::from_millis(400);
 
-    let single = measure_qps(&reader, &query, k, 1, dur);
-    let multi = measure_qps(&reader, &query, k, cores, dur);
-    let scaling = multi / single;
-    eprintln!(
-        "parallel search: 1 thread = {single:.0} q/s, {cores} threads = {multi:.0} q/s, \
-         scaling = {scaling:.2}x"
-    );
-
-    // Conservative bounds to stay green on noisy/shared CI while still catching a
-    // real regression (e.g. accidental serialization or count false-sharing):
-    if cores >= 4 {
+    // Searches that wait for each other get no faster with more threads: about
+    // 1x. That is what this catches. The bound sits just above it, because four
+    // CPUs on a CI machine can be two cores, where a tight SIMD loop tops out
+    // near 2x, and other tenants take some of that. Best of three, for noise.
+    let scaling = (0..3)
+        .map(|_| {
+            let single = measure_qps(&reader, &query, k, 1, dur);
+            let multi = measure_qps(&reader, &query, k, cores, dur);
+            eprintln!(
+                "parallel search: 1 thread = {single:.0} q/s, {cores} threads = {multi:.0} q/s, \
+                 scaling = {:.2}x",
+                multi / single
+            );
+            multi / single
+        })
+        .fold(0.0, f64::max);
+    if cores >= 2 {
         assert!(
-            scaling >= 1.8,
-            "expected >=1.8x on {cores} cores (lock-free reads should scale), got {scaling:.2}x"
-        );
-    } else if cores >= 2 {
-        assert!(
-            scaling >= 1.2,
-            "expected some scaling on {cores} cores, got {scaling:.2}x"
+            scaling >= 1.25,
+            "searches on {cores} threads should not wait for each other, got {scaling:.2}x"
         );
     }
 }
