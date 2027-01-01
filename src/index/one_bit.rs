@@ -1225,4 +1225,83 @@ mod tests {
         assert!(stopped.load(Ordering::Relaxed) >= 80, "a quarter of the odd ones had no time at all");
         assert!(served.load(Ordering::Relaxed) >= 8 * 40);
     }
+
+    /// One scan, put together by hand so that nothing depends on timing:
+    /// searches that differ in every way two can. Every order of boarding, so
+    /// each gets to be first, and next to each other one.
+    #[test]
+    fn one_scan_serves_searches_that_differ_in_everything() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = Rng::from_seed(79);
+        let (n, d) = (12 * CHUNK_ROWS + 300, 128);
+        let data = rows(1, n, d, &mut r);
+        let (mut w, reader) = index(&dir, &data[..4 * CHUNK_ROWS + 10], n);
+        let inner = reader.inner_for_tests();
+        reader.extend_sketch(&all(n), &|| false);
+        let (short, few) = (inner.sketch().get().unwrap(), reader.len());
+        write(&mut w, &data[few..], few);
+        reader.extend_sketch(&all(n), &|| false);
+        let long = inner.sketch().get().unwrap();
+        assert!(short.chunks.len() < long.chunks.len());
+
+        let bits: Arc<dyn AsRef<[u64]> + Send + Sync> =
+            Arc::new((0..n / 64 + 1).map(|_| r.next()).collect::<Vec<u64>>());
+        let odd: Arc<RoaringBitmap> = Arc::new((0..n as u32).filter(|i| i % 2 == 1).collect());
+        // (k, rows in the index when it began, its sketch, its filters)
+        let mut plans = vec![
+            (1usize, few, &short, Rows::default()),
+            (300, n, &long, Rows::default()),
+            (10, n, &short, Rows { live: Some(Arc::clone(&bits)), allowed: None }),
+            (40, n, &long, Rows { live: Some(bits), allowed: Some(odd) }),
+            (5, few, &long, Rows::default()),
+        ];
+        for round in 0..2 * plans.len() {
+            plans.rotate_left(1);
+            if round == 5 {
+                plans.reverse();
+            }
+            let mut wanted = Vec::new();
+            let aboard: Vec<_> = plans
+                .iter()
+                .map(|(k, committed, sketch, rows)| {
+                    let q = noise(d, &mut r);
+                    let filter = rows.filter();
+                    let mut best = Best::new(*k, *committed);
+                    for id in (0..*committed).filter(|&id| filter.admits(id)) {
+                        best.offer(Hit { score: dot(&q, inner.row(id, *committed)), id: id as u32 });
+                    }
+                    wanted.push(best.into_sorted());
+                    inner.sketch().set(Some(Arc::clone(sketch)));
+                    let p = prepare(inner, &q, *k, *committed).unwrap();
+                    let s = sample(inner, &q, &p, *k, &filter, *committed);
+                    let qc = QueryCodes::new(&q, inner.centers()).unwrap();
+                    Ticket::alone(Search::new(&q, qc, p, &s, *k, rows.clone(), *committed))
+                })
+                .collect();
+            let found = scan(inner, &aboard, 1 + round % 3);
+            for (i, ((got, stats), want)) in found.iter().zip(&wanted).enumerate() {
+                assert_eq!(got, want, "round {round}, search {i}");
+                assert_eq!(stats.shared, plans.len());
+                // It has the codes of every chunk any of them has codes for.
+                assert!(stats.looked < n / 2, "round {round}, search {i}: {stats:?}");
+            }
+        }
+
+        // Another rotation, another meaning for every code: never together.
+        let q = noise(d, &mut r);
+        let ready = || {
+            let p = prepare(inner, &q, 10, n).unwrap();
+            let s = sample(inner, &q, &p, 10, &Filter { live: None, allowed: None }, n);
+            Search::new(&q, QueryCodes::new(&q, inner.centers()).unwrap(), p, &s, 10, Rows::default(), n)
+        };
+        inner.sketch().set(Some(short));
+        let a = ready();
+        inner.sketch().set(Some(long));
+        let b = ready();
+        reader.clear_sketch();
+        reader.extend_sketch(&all(n), &|| false);
+        let c = ready();
+        assert!(a.fits(&b) && b.fits(&a), "the same codes, and more");
+        assert!(!a.fits(&c) && !c.fits(&b));
+    }
 }

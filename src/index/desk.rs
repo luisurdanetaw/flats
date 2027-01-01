@@ -353,4 +353,26 @@ mod tests {
             stop.store(true, Ordering::Relaxed);
         });
     }
+
+    /// The one chosen to lead next may leave at that very moment. The lead
+    /// must pass to the next in line, or to nobody.
+    #[test]
+    fn a_chosen_leader_that_leaves_passes_the_lead_on() {
+        let desk = Numbers::default();
+        let first: Arc<Ticket<u64, u64>> = Ticket::alone(1);
+        let second: Arc<Ticket<u64, u64>> = Ticket::alone(2);
+        first.set(Place::Chosen);
+        second.set(Place::Waiting);
+        {
+            let mut queue = desk.queue();
+            queue.busy = true;
+            queue.waiting = VecDeque::from([Arc::clone(&first), Arc::clone(&second)]);
+        }
+        desk.leave(&first);
+        assert!(matches!(*second.place(), Place::Chosen));
+        assert_eq!(desk.queue().waiting.len(), 1);
+        desk.leave(&second);
+        assert!(!desk.queue().busy, "nobody is left");
+        assert_eq!(desk.share(3, |_, _| true, doubled, never), Ok(Some(6)));
+    }
 }

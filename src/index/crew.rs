@@ -273,4 +273,35 @@ mod tests {
             assert_eq!(after.taken.load(Ordering::Relaxed), 30);
         }
     }
+
+    /// A helper that panics has taken work with it, so the caller must hear of
+    /// it even though its own share went well.
+    #[test]
+    fn a_panic_in_a_helper_alone_reaches_the_caller() {
+        struct OnlyHelpersPanic {
+            caller: ThreadId,
+            helped: AtomicUsize,
+        }
+        impl Work for OnlyHelpersPanic {
+            fn work(&self) {
+                if std::thread::current().id() != self.caller {
+                    self.helped.fetch_add(1, Ordering::SeqCst);
+                    panic!("as told");
+                }
+                // Wait for a helper, but not for ever: there may be none.
+                let started = std::time::Instant::now();
+                while self.helped.load(Ordering::SeqCst) == 0 && started.elapsed() < IDLE {
+                    std::thread::yield_now();
+                }
+            }
+        }
+        let job = Arc::new(OnlyHelpersPanic {
+            caller: std::thread::current().id(),
+            helped: AtomicUsize::new(0),
+        });
+        let work: Arc<dyn Work> = job.clone();
+        let result = catch_unwind(AssertUnwindSafe(|| together(&work, 2)));
+        assert_eq!(result.is_err(), job.helped.load(Ordering::SeqCst) > 0);
+        assert!(result.is_err() || most_threads() == 1, "no helper came");
+    }
 }
