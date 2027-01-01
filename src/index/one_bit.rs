@@ -792,6 +792,8 @@ mod tests {
             let asked = AtomicUsize::new(0);
             reader.extend_sketch(&all(n), &|| asked.fetch_add(1, Ordering::Relaxed) >= after);
             assert_eq!(run(Strategy::Sketched), want, "stopped after {after}");
+            // Rows it did not get to would stay without a code for good.
+            assert_eq!(reader.sketch_size().0, 0, "stopped after {after}");
             reader.extend_sketch(&all(n), &|| false);
             assert_eq!(reader.sketch_size().0, 3 * CHUNK_ROWS);
             assert_eq!(run(Strategy::Sketched), want);

@@ -228,6 +228,25 @@ PASS 2, few rows:
    return the best k (ties: lower ordinal)
 ```
 
+**Large collections get a faster first step.** From 32,768 rows, a background thread builds 1-bit codes: just the sign of each number, after a random rotation.
+
+```
+PASS 0, very cheap, 64 rows at a time, several threads:
+   from the 1-bit codes: an estimate, and an upper bound
+   drop every row whose bound is below a score k rows are known to reach
+                                    │
+                                    └──► the few left go through the 4-bit
+                                         codes and the exact score, as above
+```
+
+- **Is it exact?** Scores and order always are. A row can be wrongly dropped, but the chance is calculated: **at most 1 search in a trillion** misses a row, whatever the data and however many rows.
+- **How can 1 bit be enough?** It never decides the answer, only who is clearly out. The random rotation turns each row's error into plain luck, and luck over hundreds of dimensions is predictable.
+- **Want zero chance?** `set_strict_search(true)` uses only the two passes above.
+- **In memory only,** about 108 bytes per row at 768 dimensions. Built when a search first needs it (about 10 s for 1M rows), and again after an open or a compaction. Searches meanwhile use the 4-bit codes.
+- **Random numbers don't benefit,** real embeddings do. A sample decides per search.
+
+More on the two passes:
+
 - **4-bit codes** because a scan is limited by memory speed, and they are 1/8 of the bytes.
 - **The average is subtracted first.** Embeddings mostly point the same way, and coding that shared part would waste the 4 bits. Flats codes `row − average` and adds `query · average` back.
 - **Still exact:** each row stores how wrong its code can be, so a dropped row provably couldn't win.
@@ -384,6 +403,7 @@ Everything random prints its seed, and the seed replays the workload.
 | open, apply, checkpoint | `src/engine/mod.rs` |
 | compaction | `src/engine/compact.rs` |
 | vector file, lock-free reads | `src/index/index.rs` |
+| 1-bit search, its bound and the proof | `src/index/one_bit.rs`, `sketch.rs` |
 | two-pass search, 4-bit codes | `src/index/search.rs`, `quant.rs` |
 | WHERE bitmaps, snapshots | `src/metadata/index.rs` |
 | row values | `src/metadata/tuples.rs` |

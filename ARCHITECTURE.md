@@ -83,7 +83,8 @@ it, and carries a CRC. If it is unreadable, its rows are re-scored exactly.
 
 ### Search (`search.rs`, `quant.rs`)
 
-Still exact, still a pass over every admitted row — but over its 4-bit codes,
+This is the search small collections and strict databases use; the 1-bit pass
+below goes in front of it on large ones. Still exact, still a pass over every admitted row — but over its 4-bit codes,
 an eighth of the vector's bytes:
 
 1. **Bound** (parallel over row ranges). An integer dot product of the row's
@@ -103,6 +104,46 @@ to the lower ordinal, so the answer is identical to an exhaustive scan's, bit
 for bit (`quantized_tests` pits them against each other). The data decides
 only how many rows pass 2 reads, never what comes back. At 1M × 768 random
 vectors: ~2% reach pass 2, ~40 are read as `f32`.
+
+#### The 1-bit pass (`one_bit.rs`, `sketch.rs`)
+
+Collections of 32,768 rows or more, with 64 to 4,096 dimensions, get a third,
+coarser tier in front: 1 bit per dimension, a quarter of the 4-bit codes'
+bytes. At one bit a worst-case bound rules out nothing, so this tier uses a
+probabilistic one, with a chance of failure that is calculated rather than
+hoped for. `sketch.rs` has the derivation; in short:
+
+- Every vector (minus a center) is turned by one uniformly random rotation,
+  and only the signs are kept. Whatever the data, the part of a row its signs
+  miss then points in a random direction, and a random direction in hundreds of
+  dimensions is nearly perpendicular to the query. How far off an estimate can
+  be follows a known distribution.
+- The query is rounded to 4 bits per dimension, up or down at random, so that
+  rounding errors are independent and average out (Hoeffding).
+- Each row's bound is set so that it is too low with probability at most
+  `10⁻¹² / k`. Only the `k` rows that belong in the answer can make it wrong by
+  being dropped, so a search misses a row with probability at most **10⁻¹²**,
+  however many rows there are.
+
+The threshold is always a score `k` rows were measured to reach, and what the
+1-bit tier keeps goes through the 4-bit tiers and the `f32` kernel, so scores
+and order are exact. `Db::set_strict_search(true)` turns the tier off, which
+leaves only bounds that hold in every case.
+
+**The codes live in memory only** (`dim / 8 + 12` bytes per row; 108 MB at
+1M × 768, plus `4 × dim²` bytes for the rotation). There is no file format, no
+recovery, and nothing here can damage a database. The `flats-sketcher` thread
+builds them from the stored vectors once a search asks (about 10 s of a quarter
+of a 16-thread CPU at 1M × 768); until then, and for the newest rows (fewer
+than 1,024), searches use the 4-bit codes. They are built anew after an open
+and after a compaction. The rotation comes from the operating system's
+randomness and never leaves the process: the guarantee assumes nobody picks
+rows or queries knowing it.
+
+On data the tier cannot help with (a sample of 2,048 rows says so), the two
+passes above run instead.
+
+#### When codes do not pay
 
 On some data the bounds rule out almost nothing (near-duplicate rows, or
 a few huge coordinates that differ from row to row), and two passes would cost

@@ -148,22 +148,25 @@ full grammar and its rationale are in [`CLAUDE.md`](CLAUDE.md).
 
 ## Performance
 
-Search is exact: one pass over 4-bit codes of every live row (an eighth of
-the vectors' bytes) with a provable error bound per row, then full `f32`
-scores for the few rows the bound cannot rule out. It is bounded by memory
-bandwidth. Measured on a Ryzen 7 8700F under WSL2 (7 GB VM, ~34 GB/s), 768-dim
-`f32`, top-10, release build (`cargo bench --bench search_1m`):
+Search is exact: it passes over small codes of every live row and reads in
+full only the few rows those cannot rule out. Large collections use 1-bit
+codes first, which may miss a row in at most one search in a trillion; strict
+mode removes even that chance. Measured on a Ryzen 7 8700F under WSL2 (7 GB
+VM, ~34 GB/s), top-10, over real text embeddings, median of 50 queries
+(`benches/search_file.rs`):
 
-| | 1M vectors |
-|---|---|
-| Search (default threads) | p50 ~16 ms (was ~105 ms) |
-| Search, one thread | p50 ~28 ms |
-| Search, filter matching 10% | p50 ~4 ms |
-| Throughput, concurrent callers | ~60 QPS |
-| Index on disk | ~3.9 GB (vectors 3.1 GB + codes) |
+| Collection | Default | Strict | Plain scan |
+|---|---|---|---|
+| 110k × 1,536 (OpenAI ada-002) | 1.6 ms | 4.2 ms | 22 ms |
+| 300k × 768 (InstructorXL) | 1.8 ms | 5.3 ms | 30 ms |
+| 1M × 768 (InstructorXL) | 4.5 ms | 15.5 ms | 100 ms |
 
-Approximate (ANN) indexes are 20–100× faster at this size and give up exact
-recall. Flats is built for collections up to a few hundred thousand vectors,
+1M × 768 takes ~3.9 GB on disk, and 108 MB of memory for the 1-bit codes.
+Vectors of independent random numbers, which no real model produces, gain
+nothing from the 1-bit codes and are searched at the strict speed.
+
+Approximate (ANN) indexes still answer a single query faster if missing some
+of the true top 10 is acceptable. Flats is built for collections up to a few hundred thousand vectors,
 for exact filtered results, and for data that changes constantly.
 
 ## Building and testing
