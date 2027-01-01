@@ -1265,7 +1265,7 @@ mod tests {
             let aboard: Vec<_> = plans
                 .iter()
                 .map(|(k, committed, sketch, rows)| {
-                    let q = noise(d, &mut r);
+                    let q = data[r.next() as usize % few].clone();
                     let filter = rows.filter();
                     let mut best = Best::new(*k, *committed);
                     for id in (0..*committed).filter(|&id| filter.admits(id)) {
@@ -1284,7 +1284,11 @@ mod tests {
                 assert_eq!(got, want, "round {round}, search {i}");
                 assert_eq!(stats.shared, plans.len());
                 // It has the codes of every chunk any of them has codes for.
-                assert!(stats.looked < n / 2, "round {round}, search {i}: {stats:?}");
+                // Few results wanted: few rows looked at, unless it was scanned
+                // without the codes of the later chunks.
+                if plans[i].0 <= 10 {
+                    assert!(stats.looked < n / 3, "round {round}, search {i}: {stats:?}");
+                }
             }
         }
 
