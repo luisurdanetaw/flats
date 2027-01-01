@@ -92,8 +92,10 @@ use std::sync::{Arc, OnceLock};
 use memmap2::MmapMut;
 use roaring::RoaringBitmap;
 
+use super::one_bit;
 use super::quant::{self, Center, MAX_CENTERS, PARAM_BYTES, REFINE_BYTES, RefineParams, RowParams};
 use super::search::{self, Filter, SearchOptions, SearchStats};
+use super::sketch::CHUNK_ROWS;
 use crate::error::{Error, Result};
 use crate::osfs::MapSync;
 
@@ -215,6 +217,8 @@ pub(super) struct FlatIndexInner {
     /// Writer, before any row coded against it is written. An unset slot is
     /// unused, or was damaged on disk.
     centers: [OnceLock<Center>; MAX_CENTERS],
+    /// 1-bit codes, in memory only; see `index::one_bit`.
+    sketch: one_bit::Slot,
     /// High-water mark: `max(written ordinal) + 1`. THE publication point.
     count: AtomicU32,
 }
@@ -241,6 +245,14 @@ unsafe impl Sync for FlatIndexInner {}
 impl FlatIndexInner {
     pub(super) fn count(&self) -> usize {
         self.count.load(AtomicOrdering::Acquire) as usize
+    }
+
+    pub(super) fn dim(&self) -> usize {
+        self.dim.get()
+    }
+
+    pub(super) fn sketch(&self) -> &one_bit::Slot {
+        &self.sketch
     }
 
     /// The center slots, in order.
@@ -721,6 +733,7 @@ fn build(
         refine_params_offset: geometry.refine_params,
         centers_offset: geometry.centers,
         centers,
+        sketch: one_bit::Slot::default(),
         count: AtomicU32::new(slot.count),
     });
     let writer = Writer {
@@ -1180,6 +1193,38 @@ impl Reader {
             return Err(Error::InvalidTopK { k });
         }
         search::run(&self.inner, query, k, &Filter { live, allowed }, opts)
+    }
+
+    /// Rows that have no 1-bit codes yet, counting only whole chunks of them:
+    /// what [`extend_sketch`](Self::extend_sketch) would do now. Zero for an
+    /// index that cannot have any (too few or too many dimensions).
+    pub fn sketch_missing(&self) -> usize {
+        one_bit::missing(&self.inner) * CHUNK_ROWS
+    }
+
+    /// Build the 1-bit codes searches use on large indexes (in memory; see
+    /// `index::one_bit`) for every whole chunk of rows without them. `live` is
+    /// a liveness snapshot, as in [`search_filtered`](Self::search_filtered):
+    /// only its rows are read. Returns early once `stop` says so. Searches run
+    /// meanwhile, and use what is there.
+    pub fn extend_sketch(&self, live: &[u64], stop: &(dyn Fn() -> bool + Sync)) {
+        one_bit::extend(&self.inner, live, stop);
+    }
+
+    /// Drop the 1-bit codes. Searches already using them finish with them.
+    pub fn clear_sketch(&self) {
+        one_bit::clear(&self.inner);
+    }
+
+    #[cfg(test)]
+    pub(super) fn inner_for_tests(&self) -> &FlatIndexInner {
+        &self.inner
+    }
+
+    /// Rows with 1-bit codes, and the bytes of memory the codes take.
+    pub fn sketch_size(&self) -> (usize, usize) {
+        let sketch = self.inner.sketch();
+        (sketch.get().map_or(0, |s| s.rows()), sketch.bytes())
     }
 }
 

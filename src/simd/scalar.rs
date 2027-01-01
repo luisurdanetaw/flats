@@ -271,8 +271,8 @@ pub fn bound_rows(
 ///
 /// 64 running sums, so it is fast but NOT bit-compatible with [`dot`]. Each
 /// result is within `(len / 64 + 8) * 2^-23` of exact, relative to the
-/// product of the two norms. Plain multiplications and additions, so every
-/// build of this function returns the same bits.
+/// product of the two norms. Plain multiplications and additions in a fixed
+/// order, which every path keeps, so all return the same bits.
 #[inline(always)]
 pub fn mat_vec(matrix: &[f32], v: &[f32], out: &mut [f32]) {
     assert_eq!(matrix.len(), v.len() * out.len(), "mat_vec: shape mismatch");
@@ -293,14 +293,11 @@ pub fn mat_vec(matrix: &[f32], v: &[f32], out: &mut [f32]) {
             *lane += r * v;
         }
         // Halve the lanes until one is left.
-        let mut n = 32;
-        while n > 0 {
-            for i in 0..n {
-                lanes[i] += lanes[i + n];
-            }
-            n /= 2;
-        }
-        *out = lanes[0];
+        let lanes: [f32; 32] = std::array::from_fn(|i| lanes[i] + lanes[i + 32]);
+        let lanes: [f32; 16] = std::array::from_fn(|i| lanes[i] + lanes[i + 16]);
+        let lanes: [f32; 8] = std::array::from_fn(|i| lanes[i] + lanes[i + 8]);
+        let lanes: [f32; 4] = std::array::from_fn(|i| lanes[i] + lanes[i + 4]);
+        *out = (lanes[0] + lanes[2]) + (lanes[1] + lanes[3]);
     }
 }
 

@@ -205,14 +205,55 @@ pub unsafe fn bound_rows(
     super::scalar::bound_rows(sums, rows, q, floor, estimate, upper)
 }
 
-/// [`super::scalar::mat_vec`], compiled for AVX2.
+/// AVX2 [`super::scalar::mat_vec`]: the same operations in the same order, so
+/// the same bits. Written out because compilers make a poor job of the sum.
 ///
 /// # Safety
 ///
 /// As [`sign_sums`].
 #[target_feature(enable = "avx2")]
 pub unsafe fn mat_vec(matrix: &[f32], v: &[f32], out: &mut [f32]) {
-    super::scalar::mat_vec(matrix, v, out);
+    assert_eq!(matrix.len(), v.len() * out.len(), "mat_vec: shape mismatch");
+    let dim = v.len();
+    let whole = dim / 64 * 64;
+    // The last, partial step, padded with zeros. Its products with the padding
+    // add a zero to lanes the scalar kernel leaves alone: the same value.
+    let mut v_tail = [0f32; 64];
+    v_tail[..dim - whole].copy_from_slice(&v[whole..]);
+    for (r, out) in out.iter_mut().enumerate() {
+        let row = &matrix[r * dim..(r + 1) * dim];
+        let mut r_tail = [0f32; 64];
+        r_tail[..dim - whole].copy_from_slice(&row[whole..]);
+        // SAFETY: the features are enabled for this function and the caller
+        // confirmed the CPU has them. Loads are unaligned and read 64 floats
+        // from `at < whole <= dim` of `row` and `v`, both `dim` long, or from
+        // the 64-float tails.
+        unsafe {
+            let mut sum = [_mm256_setzero_ps(); 8];
+            let mut step = |r: *const f32, v: *const f32| {
+                for (i, sum) in sum.iter_mut().enumerate() {
+                    let (r, v) = (_mm256_loadu_ps(r.add(8 * i)), _mm256_loadu_ps(v.add(8 * i)));
+                    *sum = _mm256_add_ps(*sum, _mm256_mul_ps(r, v));
+                }
+            };
+            let mut at = 0;
+            while at < whole {
+                step(row.as_ptr().add(at), v.as_ptr().add(at));
+                at += 64;
+            }
+            if whole < dim {
+                step(r_tail.as_ptr(), v_tail.as_ptr());
+            }
+            // Halve the lanes until one is left, as the scalar kernel does.
+            let half = |a: &[__m256], i: usize, n: usize| _mm256_add_ps(a[i], a[i + n]);
+            let four = [half(&sum, 0, 4), half(&sum, 1, 4), half(&sum, 2, 4), half(&sum, 3, 4)];
+            let two = [half(&four, 0, 2), half(&four, 1, 2)];
+            let c = half(&two, 0, 1);
+            let c = _mm_add_ps(_mm256_castps256_ps128(c), _mm256_extractf128_ps(c, 1));
+            let c = _mm_add_ps(c, _mm_movehl_ps(c, c));
+            *out = _mm_cvtss_f32(_mm_add_ss(c, _mm_shuffle_ps(c, c, 1)));
+        }
+    }
 }
 
 /// [`super::scalar::sub_rows`], compiled for AVX2.

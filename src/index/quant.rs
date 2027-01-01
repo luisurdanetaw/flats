@@ -149,11 +149,15 @@ impl Center {
     pub(crate) fn vector(&self) -> &[f32] {
         &self.vector
     }
+
+    pub(crate) fn norm(&self) -> f64 {
+        self.norm
+    }
 }
 
 /// `‖v‖` rounded up, or `None` for a vector that is not quantized: a
 /// non-finite coordinate, or a norm past [`MAX_NORM`].
-fn norm(v: &[f32]) -> Option<f64> {
+pub(crate) fn norm(v: &[f32]) -> Option<f64> {
     if v.iter().any(|x| !x.is_finite()) {
         return None;
     }

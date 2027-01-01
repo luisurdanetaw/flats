@@ -1,5 +1,8 @@
 //! Exact top-`k` search over one index, in two passes.
 //!
+//! This is the search small indexes and strict databases use, and the one the
+//! faster 1-bit search (`index::one_bit`) falls back to; [`run`] picks.
+//!
 //! # The passes
 //! 1. **Bound** (parallel, sequential reads): every admitted row's 4-bit codes
 //!    give an interval `[lo, hi]` its `f32` score cannot leave (see
@@ -38,7 +41,9 @@ use std::sync::OnceLock;
 use roaring::RoaringBitmap;
 
 use super::index::{FlatIndexInner, Ordinal, SearchResult};
+use super::one_bit;
 use super::quant::QueryCodes;
+use super::sketch::{CHUNK_BLOCKS, CHUNK_ROWS};
 use crate::error::Result;
 use crate::simd::dot;
 
@@ -51,13 +56,21 @@ pub struct SearchOptions {
     pub strategy: Strategy,
 }
 
-/// The search algorithm. Every strategy returns the same answer.
+/// The search algorithm. Every strategy returns the same answer: always, for
+/// `Strict`, `Exhaustive` and `Quantized`; and for the 1-bit search except
+/// with a chance of at most one in a trillion per search (`index::one_bit`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Strategy {
-    /// Two passes when the query can be quantized and a sample of the rows
-    /// says the codes will rule enough out, else exhaustive.
+    /// The 1-bit search when the index has a sketch and a sample says it will
+    /// rule enough out, else as `Strict`.
     #[default]
     Auto,
+    /// Two passes when the query can be quantized and a sample of the rows
+    /// says the codes will rule enough out, else exhaustive.
+    Strict,
+    /// The 1-bit search, if the index has a sketch and the query can be
+    /// bounded; else as `Quantized`.
+    Sketched,
     /// Score every admitted row from its `f32` vector.
     Exhaustive,
     /// The two-pass search (falls back to exhaustive for a query it cannot
@@ -70,9 +83,13 @@ pub enum Strategy {
 pub struct SearchStats {
     /// Threads used by the scan.
     pub threads: usize,
-    /// Whether the two-pass search ran.
+    /// Whether the codes were used, by the two-pass or the 1-bit search.
     pub quantized: bool,
-    /// Rows bounded again with their refinement codes (two passes only).
+    /// Whether the 1-bit search ran.
+    pub sketched: bool,
+    /// Rows the 1-bit codes could not rule out (1-bit search only).
+    pub looked: usize,
+    /// Rows bounded again with their refinement codes.
     pub refined: usize,
     /// Rows scored from their `f32` vectors (every admitted row, for the
     /// exhaustive scan).
@@ -92,7 +109,7 @@ pub(super) struct Filter<'a> {
 
 impl Filter<'_> {
     #[inline]
-    fn admits(&self, id: usize) -> bool {
+    pub(super) fn admits(&self, id: usize) -> bool {
         if let Some(live) = self.live
             && live.get(id / 64).is_none_or(|w| w >> (id % 64) & 1 == 0)
         {
@@ -104,6 +121,40 @@ impl Filter<'_> {
             return false;
         }
         true
+    }
+
+    /// [`admits`](Self::admits) for the `CHUNK_ROWS` rows from `first` (a
+    /// multiple of that), a word per 64, none at or past `committed`.
+    pub(super) fn chunk(&self, first: usize, committed: usize) -> [u64; CHUNK_BLOCKS] {
+        let mut words = [0u64; CHUNK_BLOCKS];
+        let end = (first + CHUNK_ROWS).min(committed);
+        match self.allowed {
+            Some(allowed) => {
+                // Ordinals are u32, so `end` is at most 2^32: inclusive.
+                if first < end {
+                    for id in allowed.range(first as u32..=(end - 1) as u32) {
+                        let at = id as usize - first;
+                        words[at / 64] |= 1 << (at % 64);
+                    }
+                }
+            }
+            None => {
+                for (i, w) in words.iter_mut().enumerate() {
+                    let at = first + i * 64;
+                    *w = match end.saturating_sub(at) {
+                        0 => 0,
+                        n if n >= 64 => u64::MAX,
+                        n => (1 << n) - 1,
+                    };
+                }
+            }
+        }
+        if let Some(live) = self.live {
+            for (i, w) in words.iter_mut().enumerate() {
+                *w &= live.get(first / 64 + i).copied().unwrap_or(0);
+            }
+        }
+        words
     }
 }
 
@@ -152,24 +203,38 @@ pub(super) fn run(
     // ONE Acquire load: every row below it is addressable for the whole search.
     let committed = inner.count();
     let threads = plan_threads(opts.threads, committed);
-    let quantized = || QueryCodes::new(query, inner.centers());
-    let codes = match opts.strategy {
+    let qc = match opts.strategy {
         Strategy::Exhaustive => None,
-        Strategy::Quantized => quantized(),
-        Strategy::Auto => quantized().filter(|qc| codes_pay(inner, query, qc, k, filter, committed)),
+        _ => QueryCodes::new(query, inner.centers()),
     };
-    let (hits, stats) = match codes {
+    if let Some(qc) = &qc
+        && matches!(opts.strategy, Strategy::Auto | Strategy::Sketched)
+        && let Some(p) = one_bit::prepare(inner, query, k, committed)
+        && let sample = one_bit::sample(inner, query, &p, k, filter, committed)
+        && (sample.pays || opts.strategy == Strategy::Sketched)
+    {
+        let (hits, stats) =
+            one_bit::search(inner, query, qc, &p, &sample, k, filter, committed, threads)?;
+        return Ok((results(hits), stats));
+    }
+    let two_passes = |qc: &QueryCodes| match opts.strategy {
+        Strategy::Auto | Strategy::Strict => codes_pay(inner, query, qc, k, filter, committed),
+        _ => true,
+    };
+    let (hits, stats) = match qc.filter(two_passes) {
         Some(qc) => two_pass(inner, query, &qc, k, filter, committed, threads)?,
         None => exhaustive(inner, query, k, filter, committed, threads)?,
     };
-    let out = hits
-        .into_iter()
+    Ok((results(hits), stats))
+}
+
+fn results(hits: Vec<Hit>) -> Vec<SearchResult> {
+    hits.into_iter()
         .map(|h| SearchResult {
             id: Ordinal(h.id),
             score: h.score,
         })
-        .collect();
-    Ok((out, stats))
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -180,9 +245,9 @@ pub(super) fn run(
 /// — the row the old single-threaded scan kept on a tie, since it only
 /// replaced its worst entry on a strictly greater score.
 #[derive(Debug, Clone, Copy)]
-struct Hit {
-    score: f32,
-    id: u32,
+pub(super) struct Hit {
+    pub(super) score: f32,
+    pub(super) id: u32,
 }
 
 impl Ord for Hit {
@@ -231,13 +296,13 @@ impl PartialEq for Low {
 impl Eq for Low {}
 
 /// The `k` greatest items seen.
-struct Best<T: Ord> {
+pub(super) struct Best<T: Ord> {
     k: usize,
     heap: BinaryHeap<Reverse<T>>,
 }
 
 impl<T: Ord + Copy> Best<T> {
-    fn new(k: usize, rows: usize) -> Self {
+    pub(super) fn new(k: usize, rows: usize) -> Self {
         // `k` is a user operand that can be i64::MAX: reserve for the smaller
         // of it and the rows that exist (see `Reader::search_filtered`).
         Best {
@@ -246,7 +311,7 @@ impl<T: Ord + Copy> Best<T> {
         }
     }
 
-    fn offer(&mut self, item: T) {
+    pub(super) fn offer(&mut self, item: T) {
         if self.heap.len() < self.k {
             self.heap.push(Reverse(item));
         } else if let Some(Reverse(worst)) = self.heap.peek()
@@ -258,7 +323,7 @@ impl<T: Ord + Copy> Best<T> {
     }
 
     /// The `k`-th greatest, once there are `k`.
-    fn floor(&self) -> Option<T> {
+    pub(super) fn floor(&self) -> Option<T> {
         if self.heap.len() < self.k {
             return None;
         }
@@ -272,7 +337,7 @@ impl<T: Ord + Copy> Best<T> {
     }
 
     /// Greatest first.
-    fn into_sorted(self) -> Vec<T> {
+    pub(super) fn into_sorted(self) -> Vec<T> {
         let mut v: Vec<T> = self.heap.into_iter().map(|Reverse(x)| x).collect();
         v.sort_unstable_by(|a, b| b.cmp(a));
         v
@@ -383,6 +448,8 @@ fn exhaustive(
     let stats = SearchStats {
         threads,
         quantized: false,
+        sketched: false,
+        looked: 0,
         refined: 0,
         rescored,
         bound_time: started.elapsed(),
@@ -579,6 +646,8 @@ fn two_pass(
     let stats = SearchStats {
         threads,
         quantized: true,
+        sketched: false,
+        looked: 0,
         refined: survivors.len(),
         rescored,
         bound_time,
