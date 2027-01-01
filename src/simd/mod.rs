@@ -25,6 +25,15 @@
 //! arithmetic with no possible overflow, so every path returns the SAME `i32`
 //! — parity is plain equality. It has its own dispatch, because its best path
 //! (AVX-512 VNNI) needs features the `f32` kernels do not.
+//!
+//! ## 1-bit codes
+//!
+//! [`sign_sums`] adds up table lookups for 64 rows of 1-bit codes, for one or
+//! several queries at once; also integers, also plain equality. [`bound_rows`]
+//! turns the sums into score bounds and [`mat_vec`] rotates a vector: both are
+//! ordinary Rust loops compiled once per instruction set, with no fused
+//! operations, so their results are the same bits everywhere too. See
+//! `index::sketch` for what they are for.
 
 use core::sync::atomic::{AtomicU8, Ordering};
 
@@ -221,4 +230,140 @@ pub enum Q4Kernel {
     Avx512Vnni,
     /// aarch64 NEON.
     Neon,
+}
+
+pub use scalar::{BoundQuery, BoundRows, SIGN_DIMS, SIGN_MAX_DIMS, SIGN_MAX_ENTRY, SIGN_ROWS};
+
+const SIGN_UNINIT: u8 = 0;
+const SIGN_SCALAR: u8 = 1;
+#[cfg(target_arch = "x86_64")]
+const SIGN_AVX2: u8 = 2;
+#[cfg(target_arch = "x86_64")]
+const SIGN_AVX512: u8 = 3;
+#[cfg(target_arch = "aarch64")]
+const SIGN_NEON: u8 = 4;
+
+static SIGN_KIND: AtomicU8 = AtomicU8::new(SIGN_UNINIT);
+
+fn detect_sign() -> u8 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if avx512::sign_supported() {
+            return SIGN_AVX512;
+        }
+        if is_x86_feature_detected!("avx2") {
+            return SIGN_AVX2;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            return SIGN_NEON;
+        }
+    }
+    SIGN_SCALAR
+}
+
+fn cached_sign_kind() -> u8 {
+    let v = SIGN_KIND.load(Ordering::Relaxed);
+    if v != SIGN_UNINIT {
+        return v;
+    }
+    // Same benign race as `cached_kind`: every thread detects the same answer.
+    let d = detect_sign();
+    SIGN_KIND.store(d, Ordering::Relaxed);
+    d
+}
+
+/// Table sums for 64 rows of 1-bit codes and `M` queries.
+///
+/// Layout and contract: [`scalar::sign_sums`]. Selects the fastest kernel on
+/// first call and caches the choice.
+#[inline]
+pub fn sign_sums<const M: usize>(
+    codes: &[u8],
+    tables: [&[u8]; M],
+    out: &mut [[u16; SIGN_ROWS]; M],
+) {
+    match cached_sign_kind() {
+        #[cfg(target_arch = "x86_64")]
+        SIGN_AVX512 => {
+            // SAFETY: `cached_sign_kind` returns `SIGN_AVX512` only after
+            // `avx512::sign_supported` confirmed avx512f and avx512bw.
+            unsafe { avx512::sign_sums(codes, tables, out) }
+        }
+        #[cfg(target_arch = "x86_64")]
+        SIGN_AVX2 => {
+            // SAFETY: `cached_sign_kind` returns `SIGN_AVX2` only after
+            // `is_x86_feature_detected!("avx2")`.
+            unsafe { avx2::sign_sums(codes, tables, out) }
+        }
+        #[cfg(target_arch = "aarch64")]
+        SIGN_NEON => {
+            // SAFETY: `cached_sign_kind` returns `SIGN_NEON` only after
+            // `is_aarch64_feature_detected!("neon")`.
+            unsafe { neon::sign_sums(codes, tables, out) }
+        }
+        _ => scalar::sign_sums(codes, tables, out),
+    }
+}
+
+/// Score bounds for 64 rows; see [`scalar::bound_rows`].
+#[inline]
+pub fn bound_rows(
+    sums: &[u16; SIGN_ROWS],
+    rows: &BoundRows,
+    q: &BoundQuery,
+    floor: f32,
+    estimate: &mut [f32; SIGN_ROWS],
+    upper: &mut [f32; SIGN_ROWS],
+) -> u64 {
+    match cached_sign_kind() {
+        #[cfg(target_arch = "x86_64")]
+        SIGN_AVX512 => {
+            // SAFETY: as in `sign_sums`.
+            unsafe { avx512::bound_rows(sums, rows, q, floor, estimate, upper) }
+        }
+        #[cfg(target_arch = "x86_64")]
+        SIGN_AVX2 => {
+            // SAFETY: as in `sign_sums`.
+            unsafe { avx2::bound_rows(sums, rows, q, floor, estimate, upper) }
+        }
+        // NEON is part of the aarch64 baseline, so the plain build has it.
+        _ => scalar::bound_rows(sums, rows, q, floor, estimate, upper),
+    }
+}
+
+/// Matrix times vector; see [`scalar::mat_vec`].
+pub fn mat_vec(matrix: &[f32], v: &[f32], out: &mut [f32]) {
+    match cached_sign_kind() {
+        #[cfg(target_arch = "x86_64")]
+        SIGN_AVX512 => {
+            // SAFETY: as in `sign_sums`.
+            unsafe { avx512::mat_vec(matrix, v, out) }
+        }
+        #[cfg(target_arch = "x86_64")]
+        SIGN_AVX2 => {
+            // SAFETY: as in `sign_sums`.
+            unsafe { avx2::mat_vec(matrix, v, out) }
+        }
+        _ => scalar::mat_vec(matrix, v, out),
+    }
+}
+
+/// Subtract a weighted sum of a matrix's rows; see [`scalar::sub_rows`].
+pub fn sub_rows(matrix: &[f32], weights: &[f32], v: &mut [f32]) {
+    match cached_sign_kind() {
+        #[cfg(target_arch = "x86_64")]
+        SIGN_AVX512 => {
+            // SAFETY: as in `sign_sums`.
+            unsafe { avx512::sub_rows(matrix, weights, v) }
+        }
+        #[cfg(target_arch = "x86_64")]
+        SIGN_AVX2 => {
+            // SAFETY: as in `sign_sums`.
+            unsafe { avx2::sub_rows(matrix, weights, v) }
+        }
+        _ => scalar::sub_rows(matrix, weights, v),
+    }
 }

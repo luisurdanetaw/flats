@@ -7,6 +7,8 @@
 
 use core::arch::x86_64::*;
 
+use super::scalar::{BoundQuery, BoundRows, SIGN_ROWS};
+
 const LANES: usize = 8;
 
 /// AVX2 + FMA dot product.
@@ -115,4 +117,110 @@ unsafe fn hsum_epi32(v: __m256i) -> i32 {
     // SAFETY: `avx2` is enabled; the store targets an 8-lane local array.
     unsafe { _mm256_storeu_si256(lanes.as_mut_ptr() as *mut __m256i, v) };
     lanes.iter().fold(0i32, |a, &b| a.wrapping_add(b))
+}
+
+/// AVX2 [`super::scalar::sign_sums`]: same layout, same result. Each half of a
+/// line (32 rows) is one `ymm`; `vpshufb` looks up 32 nibbles at once, and
+/// four lookups fit in a byte before widening. One query at a time, because
+/// more would not fit in sixteen registers.
+///
+/// # Safety
+///
+/// The caller must guarantee that the CPU supports `avx2`.
+#[target_feature(enable = "avx2")]
+pub unsafe fn sign_sums<const M: usize>(
+    codes: &[u8],
+    tables: [&[u8]; M],
+    out: &mut [[u16; SIGN_ROWS]; M],
+) {
+    super::scalar::check_sign_shape(codes, &tables);
+    let steps = codes.len() / 128;
+
+    // SAFETY: `avx2` is enabled for this function and the caller confirmed the
+    // CPU has it. Every access is unaligned and in bounds: step `s` reads
+    // codes `[128s, 128s + 128)` and, from each table, `[64s, 64s + 64)`; the
+    // shape check pins `codes.len() == 128 * steps` and each table to half of
+    // that. Each half stores 32 of the 64 `u16`s of one output.
+    unsafe {
+        let low = _mm256_set1_epi8(0x0F);
+        for m in 0..M {
+            let mut both = [_mm256_setzero_si256(); 2];
+            let mut odd = [_mm256_setzero_si256(); 2];
+            for s in 0..steps {
+                let t = tables[m].as_ptr().add(64 * s);
+                let table = |i: usize| {
+                    _mm256_broadcastsi128_si256(_mm_loadu_si128(t.add(16 * i) as *const __m128i))
+                };
+                let t = [table(0), table(1), table(2), table(3)];
+                for half in 0..2 {
+                    let at = codes.as_ptr().add(128 * s + 32 * half);
+                    let c0 = _mm256_loadu_si256(at as *const __m256i);
+                    let c1 = _mm256_loadu_si256(at.add(64) as *const __m256i);
+                    let high = |c| _mm256_and_si256(_mm256_srli_epi16(c, 4), low);
+                    let x = _mm256_add_epi8(
+                        _mm256_add_epi8(
+                            _mm256_shuffle_epi8(t[0], _mm256_and_si256(c0, low)),
+                            _mm256_shuffle_epi8(t[1], high(c0)),
+                        ),
+                        _mm256_add_epi8(
+                            _mm256_shuffle_epi8(t[2], _mm256_and_si256(c1, low)),
+                            _mm256_shuffle_epi8(t[3], high(c1)),
+                        ),
+                    );
+                    // Sums of (even row + 256 * odd row) wrap; the odd rows
+                    // alone do not.
+                    both[half] = _mm256_add_epi16(both[half], x);
+                    odd[half] = _mm256_add_epi16(odd[half], _mm256_srli_epi16(x, 8));
+                }
+            }
+            for half in 0..2 {
+                let even = _mm256_sub_epi16(both[half], _mm256_slli_epi16(odd[half], 8));
+                let lo = _mm256_unpacklo_epi16(even, odd[half]);
+                let hi = _mm256_unpackhi_epi16(even, odd[half]);
+                let to = out[m].as_mut_ptr().add(32 * half);
+                _mm256_storeu_si256(to as *mut __m256i, _mm256_permute2x128_si256(lo, hi, 0x20));
+                _mm256_storeu_si256(
+                    to.add(16) as *mut __m256i,
+                    _mm256_permute2x128_si256(lo, hi, 0x31),
+                );
+            }
+        }
+    }
+}
+
+/// [`super::scalar::bound_rows`], compiled for AVX2.
+///
+/// # Safety
+///
+/// As [`sign_sums`].
+#[target_feature(enable = "avx2")]
+pub unsafe fn bound_rows(
+    sums: &[u16; SIGN_ROWS],
+    rows: &BoundRows,
+    q: &BoundQuery,
+    floor: f32,
+    estimate: &mut [f32; SIGN_ROWS],
+    upper: &mut [f32; SIGN_ROWS],
+) -> u64 {
+    super::scalar::bound_rows(sums, rows, q, floor, estimate, upper)
+}
+
+/// [`super::scalar::mat_vec`], compiled for AVX2.
+///
+/// # Safety
+///
+/// As [`sign_sums`].
+#[target_feature(enable = "avx2")]
+pub unsafe fn mat_vec(matrix: &[f32], v: &[f32], out: &mut [f32]) {
+    super::scalar::mat_vec(matrix, v, out);
+}
+
+/// [`super::scalar::sub_rows`], compiled for AVX2.
+///
+/// # Safety
+///
+/// As [`sign_sums`].
+#[target_feature(enable = "avx2")]
+pub unsafe fn sub_rows(matrix: &[f32], weights: &[f32], v: &mut [f32]) {
+    super::scalar::sub_rows(matrix, weights, v);
 }

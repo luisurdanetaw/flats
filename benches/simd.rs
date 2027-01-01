@@ -67,7 +67,48 @@ fn run<F: Fn(&[f32], &[f32]) -> f32>(name: &str, dim: usize, a: &[f32], b: &[f32
     }
 }
 
+/// 1-bit codes: one block of 64 rows, for one query and for four at once.
+fn sign_sums() {
+    println!("1-bit codes, ns per row and query (one query | four together):");
+    let mut rng = Rng::new(3);
+    for dim in [128usize, 768, 1536] {
+        let codes: Vec<u8> = (0..8 * dim)
+            .map(|_| (rng.next_f32() * 127.0) as i8 as u8)
+            .collect();
+        let table: Vec<u8> = (0..4 * dim)
+            .map(|_| (rng.next_f32().abs() * 60.0) as u8)
+            .collect();
+        let time = |f: &mut dyn FnMut()| {
+            let start = Instant::now();
+            let mut n = 0u32;
+            while start.elapsed() < TARGET {
+                (0..256).for_each(|_| f());
+                n += 256;
+            }
+            start.elapsed().as_nanos() as f64 / f64::from(n) / 64.0
+        };
+        let mut out = [[0u16; 64]; 4];
+        let one = time(&mut || {
+            let t = [black_box(&table[..])];
+            flats::simd::sign_sums(
+                black_box(&codes),
+                t,
+                black_box(out.first_chunk_mut::<1>().expect("4 >= 1")),
+            )
+        });
+        let four = time(&mut || {
+            flats::simd::sign_sums(
+                black_box(&codes),
+                [black_box(&table[..]); 4],
+                black_box(&mut out),
+            )
+        });
+        println!("  dim={dim:<5} {one:>6.2} | {:>6.2}", four / 4.0);
+    }
+}
+
 fn main() {
+    sign_sums();
     println!(
         "flats SIMD bench — selected kernel: {:?}",
         flats::simd::selected_kernel()
