@@ -52,24 +52,34 @@ On disk:
 
 ### Layout
 
-An mmap'd file (format v4): two header pages (slot A on page 0, slot B on
+An mmap'd file (format v5): two header pages (slot A on page 0, slot B on
 page 1), then the page-aligned `f32 * dim * capacity` vector region, then four
-derived regions, each page-aligned and indexed by ordinal like the vectors:
+derived regions, each page-aligned and indexed by ordinal like the vectors, and
+a few centers:
 
 ```text
 vectors                f32 × dim                 per row   the data
 codes                  4 bits × dim (128-dim blocks)         tier 1
-row parameters         16 bytes                              tier 1 scale, ‖x − x̂‖, ‖x̂‖, flags
+row parameters         16 bytes                              tier 1 scale, ‖x − x̂‖, ‖x̂‖, flags (incl. which center)
 refinement codes       4 bits × dim                          tier 2: codes of x − x̂
 refinement parameters  16 bytes                              tier 2 scale, ‖x − x̂ − r̂‖, ‖x̂ + r̂‖
+centers                f32 × dim + CRC           6 per file    averages rows are coded against
 ```
 
 A vector's **ordinal is its position** — `vectors_offset + ordinal*dim*4` — not
 an append counter. That positional identity is what makes replay idempotent
-(see below). The codes are a pure function of the vector, written by the same
-`write_at` before the row is published, so replay, compaction and backup carry
-them along with no code of their own. A v3 file (vectors only) is upgraded in
-place at open.
+(see below). The codes are derived from the vector (and a center), written by
+the same `write_at` before the row is published, so replay, compaction and
+backup carry them along with no code of their own. A v3 file (vectors only) or
+a v4 one (no centers) is upgraded in place at open.
+
+**Centers.** Embeddings share a large common part, which says nothing about the
+ranking but uses up a 4-bit code's precision. So rows are coded as `x − c`,
+where `c` is the average of up to 1,024 rows, and a query adds `q·c` back. The
+writer picks a center when the index reaches 256 rows, and a new one each time
+it has grown 16-fold, for the rows that follow; each row records the one it
+used, so nothing is ever re-coded. A center is flushed before a header counts
+it, and carries a CRC. If it is unreadable, its rows are re-scored exactly.
 
 ### Search (`search.rs`, `quant.rs`)
 
@@ -95,8 +105,8 @@ only how many rows pass 2 reads, never what comes back. At 1M × 768 random
 vectors: ~2% reach pass 2, ~40 are read as `f32`.
 
 On some data the bounds rule out almost nothing (near-duplicate rows, or
-embeddings with one dominant coordinate, such as ada-002), and two passes would
-cost more than one. So a search first tries the bounds on up to 256 rows and
+a few huge coordinates that differ from row to row), and two passes would cost
+more than one. So a search first tries the bounds on up to 256 rows and
 runs the plain exhaustive scan when they look too weak. Real embeddings can be
 measured with `benches/search_file.rs`.
 

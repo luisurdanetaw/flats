@@ -47,9 +47,8 @@ follow [docs/versioning.md](docs/versioning.md).
 ### Changed
 
 - **Search is ~6× faster at 1M random vectors, and still exact.** How much
-  real embeddings gain depends on the model: 2–4× on 300k × 768 InstructorXL,
-  nothing on OpenAI's ada-002, where a sample of the rows detects that the
-  codes cannot help and the plain scan runs instead. It scans 4-bit
+  real embeddings gain depends on the model: about 5× on both 300k × 768
+  InstructorXL and 110k × 1536 OpenAI ada-002. It scans 4-bit
   codes of every row (an eighth of the bytes) with a provable error bound per
   row, re-checks the few rows the bound cannot rule out with a second 4-bit
   tier, and scores only the rest from the `f32` vectors; a large collection
@@ -57,6 +56,9 @@ follow [docs/versioning.md](docs/versioning.md).
   for bit, to an exhaustive scan, ties included (the lower ordinal wins). The
   index file is ~25% larger (768-dim), and each insert spends a few µs
   computing codes.
+- **Vector index format v5:** the 4-bit codes are of each vector minus an
+  average of the rows, which is what makes them work on ada-002. Older files
+  are upgraded when opened (about 0.2 s for 60k × 768).
 - **The public API is curated:** internal modules are private unless the
   `internals` feature is on (tests only, no semver).
 - **A damaged or missing store file is refused** when the WAL can't rebuild

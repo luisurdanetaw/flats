@@ -229,8 +229,9 @@ PASS 2, few rows:
 ```
 
 - **4-bit codes** because a scan is limited by memory speed, and they are 1/8 of the bytes.
+- **The average is subtracted first.** Embeddings mostly point the same way, and coding that shared part would waste the 4 bits. Flats codes `row − average` and adds `query · average` back.
 - **Still exact:** each row stores how wrong its code can be, so a dropped row provably couldn't win.
-- **When codes don't help** (near-identical vectors, one huge coordinate), a 256-row sample shows it and a plain scan runs.
+- **When codes don't help** (near-identical vectors, huge coordinates that differ per row), a 256-row sample shows it and a plain scan runs.
 - **No HNSW or IVF:** those are approximate, and need building and tuning.
 - **SIMD:** the best kernel for the CPU is picked on first use (AVX2, AVX-512, NEON or scalar). All give bit-identical results, so an answer never depends on the machine.
 

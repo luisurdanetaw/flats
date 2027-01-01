@@ -32,9 +32,10 @@ does. From 1.0 on, only a major bump breaks anything below.
   actually wrote, and a format change adds a new fixture (see
   `tests/fixtures/README.md`).
 
-  The vector index reads v3 and v4: a v3 file (vectors only) is upgraded in
-  place when it is opened, by computing the 4-bit codes v4 adds (crash-safe:
-  the header switches to v4 last). The metadata and tuple snapshots read only
+  The vector index reads v3 to v5: a v3 file (vectors only) or a v4 one
+  (4-bit codes without centers) is upgraded in place when it is opened, by
+  computing the codes again (crash-safe: the header switches to v5 last). That
+  first open takes longer on a large collection. The metadata and tuple snapshots read only
   their current version today. A bump to one of them must add a read path
   for the old version in the same change; without one, an old file would
   be refused as damaged.

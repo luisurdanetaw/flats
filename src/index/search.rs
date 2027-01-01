@@ -26,8 +26,8 @@
 //!
 //! # When the codes do not pay
 //! On some data the bounds rule out almost nothing: near-duplicate rows, or
-//! embeddings with one coordinate far larger than the rest (OpenAI's ada-002),
-//! which stretches the 4-bit scale. Two passes then cost MORE than one, so
+//! rows whose largest coordinates stretch the 4-bit scale and are not shared
+//! (shared ones are subtracted first; see `index::quant`, "Centers"). Two passes then cost MORE than one, so
 //! [`Strategy::Auto`] first tries the bounds on a small sample of rows and
 //! runs the exhaustive scan when they look too weak ([`codes_pay`]).
 
@@ -152,12 +152,11 @@ pub(super) fn run(
     // ONE Acquire load: every row below it is addressable for the whole search.
     let committed = inner.count();
     let threads = plan_threads(opts.threads, committed);
+    let quantized = || QueryCodes::new(query, inner.centers());
     let codes = match opts.strategy {
         Strategy::Exhaustive => None,
-        Strategy::Quantized => QueryCodes::new(query),
-        Strategy::Auto => {
-            QueryCodes::new(query).filter(|qc| codes_pay(inner, query, qc, k, filter, committed))
-        }
+        Strategy::Quantized => quantized(),
+        Strategy::Auto => quantized().filter(|qc| codes_pay(inner, query, qc, k, filter, committed)),
     };
     let (hits, stats) = match codes {
         Some(qc) => two_pass(inner, query, &qc, k, filter, committed, threads)?,
@@ -422,7 +421,7 @@ fn codes_pay(
         }
         let params = inner.params(id, committed);
         scores.push(dot(query, inner.row(id, committed)));
-        uppers.push(if params.flags == 0 {
+        uppers.push(if params.bounded() {
             let d = qc.dot(inner.codes(id, committed));
             let d2 = qc.dot(inner.refine_codes(id, committed));
             let (_, first) = qc.bounds(params, d);
@@ -454,9 +453,9 @@ fn codes_pay(
 struct Bounded {
     /// The `k` best lower bounds in this range.
     seeds: Best<Low>,
-    /// Every row not yet ruled out: ordinal, its first-tier `dot_q4` (for the
+    /// Every row not yet ruled out: ordinal, its first-tier dot (for the
     /// refined bound), and its upper bound.
-    candidates: Vec<(u32, i32, f64)>,
+    candidates: Vec<(u32, f64, f64)>,
 }
 
 fn bound_range(
@@ -469,7 +468,7 @@ fn bound_range(
     b: usize,
 ) -> Result<Bounded> {
     let mut seeds = Best::new(k, b - a);
-    let mut candidates: Vec<(u32, i32, f64)> = Vec::new();
+    let mut candidates: Vec<(u32, f64, f64)> = Vec::new();
     let mut prune_at = 4096usize;
     for id in a..b {
         if check_due(id, a) {
@@ -479,10 +478,10 @@ fn bound_range(
             continue;
         }
         let params = inner.params(id, committed);
-        let d = if params.flags == 0 {
+        let d = if params.bounded() {
             qc.dot(inner.codes(id, committed))
         } else {
-            0 // unbounded: `bounds` ignores it
+            0.0 // unbounded: `bounds` ignores it
         };
         let (lo, hi) = qc.bounds(params, d);
         if lo > f64::NEG_INFINITY {
@@ -538,7 +537,7 @@ fn two_pass(
             .map(|s| f64::from(dot(query, inner.row(s.id as usize, committed))))
             .fold(f64::INFINITY, f64::min)
     };
-    let survivors: Vec<(u32, i32)> = candidates
+    let survivors: Vec<(u32, f64)> = candidates
         .into_iter()
         .flatten()
         .filter(|&(_, _, hi)| hi >= threshold)
@@ -555,7 +554,7 @@ fn two_pass(
             }
             let row = id as usize;
             let params = inner.params(row, committed);
-            if params.flags == 0 {
+            if params.bounded() {
                 let refine = inner.refine_params(row, committed);
                 let d2 = qc.dot(inner.refine_codes(row, committed));
                 let (_, hi) = qc.refined_bounds(params, d, refine, d2);
