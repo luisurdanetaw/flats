@@ -275,7 +275,8 @@ pub(super) fn sample(
         p.sketch.chunks[b / CHUNK_BLOCKS].bound(b % CHUNK_BLOCKS, [&p.query], [0.0], &mut out);
         for lane in 0..SIGN_ROWS {
             let id = b * SIGN_ROWS + lane;
-            if filter.admits(id) {
+            // The sketch may have grown past the rows this search began with.
+            if id < committed && filter.admits(id) {
                 rows.push((out[0].estimate[lane], out[0].upper[lane], id));
             }
         }
@@ -866,5 +867,31 @@ mod tests {
                 });
             }
         });
+    }
+
+    /// A search that began before the last rows arrived may find a sketch that
+    /// already has them. They are not in its answer, or in its sample.
+    #[test]
+    fn a_sketch_newer_than_the_search_adds_no_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = Rng::from_seed(80);
+        let (n, before) = (4 * CHUNK_ROWS, 2 * CHUNK_ROWS + 5);
+        let data = rows(1, n, 64, &mut r);
+        let (_w, reader) = index(&dir, &data, n);
+        reader.extend_sketch(&all(n), &|| false);
+        let inner = reader.inner_for_tests();
+        let filter = Filter { live: None, allowed: None };
+        for row in [n - 1, before, 3] {
+            // The best match would be a row that is too new, but for the last.
+            let q = &data[row];
+            let p = prepare(inner, q, 5, before).unwrap();
+            let s = sample(inner, q, &p, 5, &filter, before);
+            let fifth = {
+                let mut scores: Vec<f32> = data[..before].iter().map(|x| dot(q, x)).collect();
+                scores.sort_by(|a, b| b.total_cmp(a));
+                scores[4]
+            };
+            assert!(s.floor <= fifth, "a floor {} no five of its rows reach", s.floor);
+        }
     }
 }
