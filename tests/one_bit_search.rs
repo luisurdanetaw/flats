@@ -330,3 +330,44 @@ fn searches_stay_consistent_while_everything_changes() {
         assert_eq!(db.search(c, q, 50).expect("search"), want);
     }
 }
+
+/// `Db::interrupt` stops searches that share scans, all of them, promptly; the
+/// ones after it are untouched.
+#[test]
+fn an_interrupt_reaches_searches_that_share_a_scan() {
+    let dir = tempfile::tempdir().expect("dir");
+    let mut r = Rng(9);
+    let db = Db::open(dir.path(), &[], manual()).expect("open");
+    let c = create(&db, "docs", ROWS);
+    load(&db, c, &mut Model::new(), 0, ROWS, &mut r);
+    wait_for_codes(&db, c, ROWS / 1024 * 1024);
+    let (stopped, done) = (AtomicUsize::new(0), AtomicBool::new(false));
+    std::thread::scope(|s| {
+        for t in 0..12u64 {
+            let (db, stopped, done) = (&db, &stopped, &done);
+            s.spawn(move || {
+                let mut r = Rng(40 + t);
+                while !done.load(Ordering::Acquire) {
+                    match db.search(c, &r.vector(), 10) {
+                        Ok(hits) => assert_eq!(hits.len(), 10),
+                        Err(flats::Error::Interrupted { .. }) => {
+                            stopped.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(e) => panic!("{e}"),
+                    }
+                }
+            });
+        }
+        let started = Instant::now();
+        while stopped.load(Ordering::Relaxed) < 50 && started.elapsed() < Duration::from_secs(30) {
+            db.interrupt();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        done.store(true, Ordering::Release);
+    });
+    assert!(
+        stopped.load(Ordering::Relaxed) >= 50,
+        "interrupts did not get through"
+    );
+    assert_eq!(db.search(c, &r.vector(), 10).expect("search").len(), 10);
+}

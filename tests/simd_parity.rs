@@ -460,6 +460,14 @@ fn bound_rows_and_mat_vec_are_the_same_bits_everywhere() {
             run(&|e, u| flats::simd::bound_rows(&sums, &rows, &q, floor, e, u)),
             want
         );
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 confirmed above.
+            let avx2 = |e: &mut _, u: &mut _| unsafe {
+                flats::simd::avx2::bound_rows(&sums, &rows, &q, floor, e, u)
+            };
+            assert_eq!(run(&avx2), want);
+        }
         for (i, &u) in want.2.iter().enumerate() {
             let below = u != u32::MAX && f32::from_bits(u) < floor;
             assert_eq!(

@@ -36,7 +36,7 @@
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use roaring::RoaringBitmap;
 
@@ -50,7 +50,8 @@ use crate::simd::dot;
 /// How a search runs. The default is what the engine uses.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SearchOptions {
-    /// Worker threads; `None` picks from the row count and the host.
+    /// Worker threads; `None` picks from the row count and the host, and lets
+    /// a 1-bit search share its scan with others.
     pub threads: Option<usize>,
     /// Which algorithm; see [`Strategy`].
     pub strategy: Strategy,
@@ -87,6 +88,8 @@ pub struct SearchStats {
     pub quantized: bool,
     /// Whether the 1-bit search ran.
     pub sketched: bool,
+    /// Searches that shared the scan, this one included (1-bit search only).
+    pub shared: usize,
     /// Rows the 1-bit codes could not rule out (1-bit search only).
     pub looked: usize,
     /// Rows bounded again with their refinement codes.
@@ -192,12 +195,14 @@ fn plan_threads(requested: Option<usize>, rows: usize) -> usize {
     }
 }
 
-/// Run the search; `query` and `k` are already validated.
+/// Run the search; `query` and `k` are already validated. `rows` is `filter`
+/// in a form other threads can hold, asked for only if it is needed.
 pub(super) fn run(
-    inner: &FlatIndexInner,
+    inner: &Arc<FlatIndexInner>,
     query: &[f32],
     k: usize,
     filter: &Filter<'_>,
+    rows: impl FnOnce() -> one_bit::Rows,
     opts: &SearchOptions,
 ) -> Result<(Vec<SearchResult>, SearchStats)> {
     // ONE Acquire load: every row below it is addressable for the whole search.
@@ -207,16 +212,28 @@ pub(super) fn run(
         Strategy::Exhaustive => None,
         _ => QueryCodes::new(query, inner.centers()),
     };
-    if let Some(qc) = &qc
-        && matches!(opts.strategy, Strategy::Auto | Strategy::Sketched)
-        && let Some(p) = one_bit::prepare(inner, query, k, committed)
-        && let sample = one_bit::sample(inner, query, &p, k, filter, committed)
-        && (sample.pays || opts.strategy == Strategy::Sketched)
-    {
-        let (hits, stats) =
-            one_bit::search(inner, query, qc, &p, &sample, k, filter, committed, threads)?;
-        return Ok((results(hits), stats));
-    }
+    let sketch = if let (Some(_), Strategy::Auto | Strategy::Sketched) = (&qc, opts.strategy) {
+        one_bit::prepare(inner, query, k, committed)
+            .map(|p| {
+                let sample = one_bit::sample(inner, query, &p, k, filter, committed);
+                (p, sample)
+            })
+            .filter(|(_, sample)| sample.pays || opts.strategy == Strategy::Sketched)
+    } else {
+        None
+    };
+    let qc = match (qc, sketch) {
+        (Some(qc), Some((p, sample))) => {
+            let search = one_bit::Search::new(query, qc, p, &sample, k, rows(), committed);
+            if let Some((hits, stats)) = one_bit::run(inner, search, opts.threads)? {
+                return Ok((results(hits), stats));
+            }
+            // The scan it shared failed in someone else's thread. Theirs to
+            // report; this search goes the other way instead.
+            QueryCodes::new(query, inner.centers())
+        }
+        (qc, _) => qc,
+    };
     let two_passes = |qc: &QueryCodes| match opts.strategy {
         Strategy::Auto | Strategy::Strict => codes_pay(inner, query, qc, k, filter, committed),
         _ => true,
@@ -449,6 +466,7 @@ fn exhaustive(
         threads,
         quantized: false,
         sketched: false,
+        shared: 0,
         looked: 0,
         refined: 0,
         rescored,
@@ -647,6 +665,7 @@ fn two_pass(
         threads,
         quantized: true,
         sketched: false,
+        shared: 0,
         looked: 0,
         refined: survivors.len(),
         rescored,

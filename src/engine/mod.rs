@@ -2754,7 +2754,7 @@ impl Db {
         // bare SEARCH could rank a vector that a scan issued at the same instant
         // would not show — one collection, two answers.
         let live = coll.live.resolve();
-        self.rank(&coll, query, k, &live, None)
+        self.rank(&coll, query, k, live, None)
     }
 
     /// The one way the engine searches: rank the rows of `coll` that are in
@@ -2764,8 +2764,8 @@ impl Db {
         coll: &Collection,
         query: &[f32],
         k: usize,
-        live: &meta::LiveSet,
-        allowed: Option<&RoaringBitmap>,
+        live: Arc<meta::LiveSet>,
+        allowed: Option<Arc<RoaringBitmap>>,
     ) -> Result<Vec<SearchResult>> {
         self.sketcher.searched(coll);
         let opts = SearchOptions {
@@ -2778,7 +2778,7 @@ impl Db {
         };
         let (hits, _) = coll
             .reader
-            .search_with(query, k, Some(live.bits()), allowed, &opts)?;
+            .search_owned(query, k, live, allowed, &opts)?;
         Ok(hits)
     }
 
@@ -2788,8 +2788,8 @@ impl Db {
         collection: u32,
         query: &[f32],
         k: usize,
-        live: &meta::LiveSet,
-        allowed: Option<&RoaringBitmap>,
+        live: Arc<meta::LiveSet>,
+        allowed: Option<Arc<RoaringBitmap>>,
     ) -> Result<Vec<SearchResult>> {
         self.rank(&*self.collection(collection)?, query, k, live, allowed)
     }
@@ -2836,7 +2836,7 @@ impl Db {
     ) -> Result<Vec<SearchResult>> {
         let coll = self.collection(collection)?;
         let live = coll.live.resolve();
-        self.rank(&coll, query, k, &live, Some(allowed))
+        self.rank(&coll, query, k, live, Some(Arc::new(allowed.clone())))
     }
 
     /// Create a new collection through the WAL (Phase 6): DDL is a mutation,

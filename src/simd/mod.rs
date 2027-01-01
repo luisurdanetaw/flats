@@ -367,3 +367,21 @@ pub fn sub_rows(matrix: &[f32], weights: &[f32], v: &mut [f32]) {
         _ => scalar::sub_rows(matrix, weights, v),
     }
 }
+
+/// Ask the CPU to start loading `data`, which is about to be read. Changes
+/// speed only; does nothing where there is no such instruction on stable Rust.
+#[inline(always)]
+pub fn prefetch<T>(data: &[T]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use core::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        let (start, len) = (data.as_ptr().cast::<i8>(), size_of_val(data));
+        for at in (0..len).step_by(64) {
+            // SAFETY: SSE is part of the x86_64 baseline, a prefetch never
+            // faults, and the pointer stays inside `data`.
+            unsafe { _mm_prefetch::<_MM_HINT_T0>(start.add(at)) };
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = data;
+}

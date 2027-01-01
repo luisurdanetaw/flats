@@ -105,6 +105,38 @@ fn sign_sums() {
         });
         println!("  dim={dim:<5} {one:>6.2} | {:>6.2}", four / 4.0);
     }
+    let column = |rng: &mut Rng| std::array::from_fn(|_| rng.next_f32());
+    let rows = flats::simd::BoundRows {
+        scale: column(&mut rng),
+        spread: column(&mut rng),
+        offset: column(&mut rng),
+    };
+    let q = flats::simd::BoundQuery {
+        base: 0.1,
+        step: 0.01,
+        origin: -3.0,
+        spread: 0.3,
+        rounding: 0.01,
+        fixed: 1e-5,
+    };
+    let (sums, mut estimate, mut upper) = ([300u16; 64], [0f32; 64], [0f32; 64]);
+    let start = Instant::now();
+    let mut n = 0u32;
+    while start.elapsed() < TARGET {
+        for _ in 0..256 {
+            black_box(flats::simd::bound_rows(
+                black_box(&sums),
+                black_box(&rows),
+                &q,
+                black_box(0.5),
+                &mut estimate,
+                &mut upper,
+            ));
+        }
+        n += 256;
+    }
+    let ns = start.elapsed().as_nanos() as f64 / f64::from(n) / 64.0;
+    println!("  bounds from the sums: {ns:.2} ns per row");
 }
 
 fn main() {

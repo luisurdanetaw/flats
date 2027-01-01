@@ -29,6 +29,13 @@
 //! the floor, which makes it likely to raise it; the others that tier 1 kept
 //! are put aside until the thread is through with its blocks.
 //!
+//! # Sharing
+//! Most of the time goes into reading the codes, and the same reading serves
+//! several searches: each block's bounds are computed for up to four at once.
+//! Searches that arrive while a scan is running share the next one (see
+//! `index::desk`). Each keeps its own snapshot, filter, `k`, floor and
+//! timeout, so sharing changes no answer.
+//!
 //! # Why the answer is right
 //! The floor is always a score that `k` admitted rows reach, and only rises.
 //! Tiers 2 and 3 never understate a row, so what they drop scores strictly
@@ -38,18 +45,23 @@
 //! trillion (see `index::sketch`). Everything returned is ranked by its exact
 //! score either way.
 
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
+use roaring::RoaringBitmap;
+
+use super::crew;
+use super::desk::{Desk, Ticket};
 use super::index::FlatIndexInner;
 use super::quant::{Center, QueryCodes};
-use super::search::{Best, Filter, Hit, SearchStats, fan_out};
+use super::search::{Best, Filter, Hit, SearchStats, fan_out, host_threads};
 use super::sketch::{
     BlockBounds, CHUNK_BLOCKS, CHUNK_ROWS, Chunk, FAILURE, Frame, MAX_DIM, MIN_DIM, Rng, Rotation,
     SketchQuery,
 };
+use crate::cancel::Watch;
 use crate::error::Result;
-use crate::simd::{SIGN_ROWS, dot};
+use crate::simd::{SIGN_ROWS, dot, prefetch};
 
 /// Rows averaged for the center.
 const CENTER_SAMPLE: usize = 4096;
@@ -354,163 +366,406 @@ impl Top {
             self.floor.store(worst.score.to_bits(), Ordering::Relaxed);
         }
     }
+
+    /// The best, most similar first; leaves nothing behind.
+    fn take(&self) -> Vec<Hit> {
+        let mut best = self.best.lock().unwrap_or_else(PoisonError::into_inner);
+        std::mem::replace(&mut *best, Best::new(0, 0)).into_sorted()
+    }
 }
 
-/// What one thread did.
-#[derive(Default, Clone, Copy)]
+/// What was done for one search.
+#[derive(Default)]
 struct Work {
+    threads: usize,
     looked: usize,
     refined: usize,
     rescored: usize,
+    /// Scratch space for [`Scan::look`].
+    tiers: Tiers,
 }
 
-/// Run the search. `qc` is the same query for the 4-bit codes.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn search(
-    inner: &FlatIndexInner,
-    query: &[f32],
-    qc: &QueryCodes,
-    p: &Prepared,
-    sample: &Sample,
-    k: usize,
-    filter: &Filter<'_>,
+/// Rows on their way through the exact tiers.
+#[derive(Default)]
+struct Tiers {
+    /// For the 4-bit codes.
+    first: Vec<u32>,
+    /// For the refinement codes, with the first tier's dot product.
+    second: Vec<(u32, f64)>,
+    /// For the `f32` vectors.
+    third: Vec<u32>,
+}
+
+/// Which rows a search may return, owned, so that other threads can read it.
+#[derive(Clone, Default)]
+pub(super) struct Rows {
+    pub(super) live: Option<Arc<dyn AsRef<[u64]> + Send + Sync>>,
+    pub(super) allowed: Option<Arc<RoaringBitmap>>,
+}
+
+impl Rows {
+    pub(super) fn filter(&self) -> Filter<'_> {
+        Filter {
+            live: self.live.as_ref().map(|l| (**l).as_ref()),
+            allowed: self.allowed.as_deref(),
+        }
+    }
+}
+
+/// One search, ready to scan: everything a scan needs, owned.
+pub(super) struct Search {
+    query: Vec<f32>,
+    qc: QueryCodes,
+    prepared: Prepared,
+    rows: Rows,
     committed: usize,
+    top: Top,
+    work: Mutex<Work>,
+    /// Stops this search, and only this one, when its statement is stopped.
+    watch: Option<Watch>,
+    stopped: AtomicBool,
+}
+
+impl Search {
+    pub(super) fn new(
+        query: &[f32],
+        qc: QueryCodes,
+        prepared: Prepared,
+        sample: &Sample,
+        k: usize,
+        rows: Rows,
+        committed: usize,
+    ) -> Search {
+        Search {
+            query: query.to_vec(),
+            qc,
+            top: Top::new(k, committed, sample.floor),
+            prepared,
+            rows,
+            committed,
+            work: Mutex::default(),
+            watch: crate::cancel::current(),
+            stopped: AtomicBool::new(false),
+        }
+    }
+
+    /// Whether to go on with this search. Asks its watch.
+    fn wanted(&self) -> bool {
+        if self.stopped.load(Ordering::Relaxed) {
+            return false;
+        }
+        if self.watch.as_ref().is_some_and(|w| w.check().is_err()) {
+            self.stopped.store(true, Ordering::Relaxed);
+            return false;
+        }
+        true
+    }
+
+    /// Whether two searches can share a scan: the same codes, or one's codes
+    /// are the other's with more added.
+    fn fits(&self, other: &Search) -> bool {
+        Arc::ptr_eq(&self.prepared.sketch.frame, &other.prepared.sketch.frame)
+    }
+}
+
+/// What a scan gives each of its searches. Not to be used if the search was
+/// stopped, which its own thread finds out from its watch.
+pub(super) type Found = (Vec<Hit>, SearchStats);
+
+/// Where searches of one index meet to share scans.
+pub(super) type ScanDesk = Desk<Search, Found>;
+
+/// How many rows ahead to start loading codes.
+const LOOK_AHEAD: usize = 8;
+
+/// Rows times searches worth one more thread.
+const SHARE_PER_THREAD: usize = 1 << 16;
+
+/// Run `search`, sharing the scan with others that are waiting. With a thread
+/// count given it runs by itself, on that many. `None` if the scan failed: it
+/// panicked, in the thread of another search that shared it.
+pub(super) fn run(
+    inner: &Arc<FlatIndexInner>,
+    search: Search,
+    threads: Option<usize>,
+) -> Result<Option<Found>> {
+    let found = match threads {
+        Some(threads) => {
+            let alone = [Ticket::alone(search)];
+            scan(inner, &alone, threads.max(1)).pop()
+        }
+        None => inner.desk().share(
+            search,
+            Search::fits,
+            |aboard| {
+                let work: usize = aboard.iter().map(|t| t.search.committed).sum();
+                // A lone search is bound by memory, which a few threads use up.
+                // With several aboard it is bound by arithmetic: use them all.
+                let most = if aboard.len() > SIDE_BY_SIDE {
+                    crew::most_threads()
+                } else {
+                    host_threads()
+                };
+                let threads = work.div_ceil(SHARE_PER_THREAD).clamp(1, most);
+                scan(inner, aboard, threads)
+            },
+            crate::cancel::check,
+        )?,
+    };
+    // A stopped search has found nothing worth returning.
+    crate::cancel::check()?;
+    Ok(found)
+}
+
+/// One pass over the codes for several searches.
+struct Scan {
+    inner: Arc<FlatIndexInner>,
+    aboard: Vec<Arc<Ticket<Search, Found>>>,
+    /// The longest list of chunks among the searches'; each of them has a
+    /// prefix of it.
+    sketch: Arc<Sketch>,
+    /// Chunks are handed out one at a time: their cost varies with the filters
+    /// and with how many rows need a closer look.
+    next: AtomicUsize,
+    units: usize,
+}
+
+fn scan(
+    inner: &Arc<FlatIndexInner>,
+    aboard: &[Arc<Ticket<Search, Found>>],
     threads: usize,
-) -> Result<(Vec<Hit>, SearchStats)> {
+) -> Vec<Found> {
     let started = std::time::Instant::now();
-    let top = Top::new(k, committed, sample.floor);
-    let units = committed.div_ceil(CHUNK_ROWS);
-    // Chunks are handed out one at a time: their cost varies with the filter
-    // and with how many rows need a closer look.
-    let next = AtomicUsize::new(0);
-    let parts = fan_out(threads.min(units), threads.min(units), |_, _| {
-        let mut work = Work::default();
-        let mut later = Vec::new();
+    let searches = || aboard.iter().map(|t| &t.search);
+    let Some(longest) = searches().max_by_key(|s| s.prepared.sketch.chunks.len()) else {
+        return Vec::new();
+    };
+    let units = searches().map(|s| s.committed).max().unwrap_or(0).div_ceil(CHUNK_ROWS);
+    let work: Arc<dyn crew::Work> = Arc::new(Scan {
+        inner: Arc::clone(inner),
+        aboard: aboard.to_vec(),
+        sketch: Arc::clone(&longest.prepared.sketch),
+        next: AtomicUsize::new(0),
+        units,
+    });
+    crew::together(&work, threads.min(units).saturating_sub(1));
+    drop(work);
+    searches()
+        .map(|s| {
+            let work = s.work.lock().unwrap_or_else(PoisonError::into_inner);
+            let stats = SearchStats {
+                threads: work.threads,
+                quantized: true,
+                sketched: true,
+                shared: aboard.len(),
+                looked: work.looked,
+                refined: work.refined,
+                rescored: work.rescored,
+                bound_time: started.elapsed(),
+                rescore_time: std::time::Duration::ZERO,
+            };
+            (s.top.take(), stats)
+        })
+        .collect()
+}
+
+/// One thread's notes on one search.
+#[derive(Default)]
+struct Notes {
+    work: Work,
+    /// Rows put aside, with their upper bounds.
+    later: Vec<(u32, f32)>,
+}
+
+impl crew::Work for Scan {
+    fn work(&self) {
+        let searches: Vec<&Search> = self.aboard.iter().map(|t| &t.search).collect();
+        let mut notes: Vec<Notes> = searches.iter().map(|_| Notes::default()).collect();
         loop {
-            let unit = next.fetch_add(1, Ordering::Relaxed);
-            if unit >= units {
+            let unit = self.next.fetch_add(1, Ordering::Relaxed);
+            if unit >= self.units {
                 break;
             }
-            crate::cancel::check()?;
-            scan_chunk(inner, query, qc, p, filter, committed, unit, &top, &mut work, &mut later);
-        }
-        for some in later.chunks(crate::cancel::KERNEL_CHECK_EVERY) {
-            crate::cancel::check()?;
-            for &(id, upper) in some {
-                // Dropped only if strictly below; a NaN stays.
-                if !matches!(upper.partial_cmp(&top.floor()), Some(std::cmp::Ordering::Less)) {
-                    look(inner, query, qc, id as usize, committed, &top, &mut work);
-                }
+            let mut wanted = false;
+            for (searches, notes) in searches.chunks(SIDE_BY_SIDE).zip(notes.chunks_mut(SIDE_BY_SIDE)) {
+                wanted |= self.chunk(unit, searches, notes);
+            }
+            if !wanted {
+                break;
             }
         }
-        Ok(work)
-    })?;
-    let work = parts.iter().fold(Work::default(), |a, b| Work {
-        looked: a.looked + b.looked,
-        refined: a.refined + b.refined,
-        rescored: a.rescored + b.rescored,
-    });
-    let best = top.best.into_inner().unwrap_or_else(PoisonError::into_inner);
-    let stats = SearchStats {
-        threads: parts.len(),
-        quantized: true,
-        sketched: true,
-        looked: work.looked,
-        refined: work.refined,
-        rescored: work.rescored,
-        bound_time: started.elapsed(),
-        rescore_time: std::time::Duration::ZERO,
-    };
-    Ok((best.into_sorted(), stats))
+        for (s, notes) in searches.iter().zip(&mut notes) {
+            let Notes { work, later } = notes;
+            for some in later.chunks(crate::cancel::KERNEL_CHECK_EVERY) {
+                if !s.wanted() {
+                    break;
+                }
+                let floor = s.top.floor();
+                // Dropped only if strictly below; a NaN stays.
+                let below = |upper: f32| matches!(upper.partial_cmp(&floor), Some(std::cmp::Ordering::Less));
+                let rows = some.iter().filter(|&&(_, upper)| !below(upper)).map(|&(id, _)| id);
+                self.look(s, rows, work);
+            }
+            let mut total = s.work.lock().unwrap_or_else(PoisonError::into_inner);
+            total.threads += 1;
+            total.looked += work.looked;
+            total.refined += work.refined;
+            total.rescored += work.rescored;
+        }
+    }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn scan_chunk(
-    inner: &FlatIndexInner,
-    query: &[f32],
-    qc: &QueryCodes,
-    p: &Prepared,
-    filter: &Filter<'_>,
-    committed: usize,
-    unit: usize,
-    top: &Top,
-    work: &mut Work,
-    later: &mut Vec<(u32, f32)>,
-) {
-    let first = unit * CHUNK_ROWS;
-    let admitted = filter.chunk(first, committed);
-    let chunk = p.sketch.chunks.get(unit);
-    for (b, &mask) in admitted.iter().enumerate() {
-        if mask == 0 {
-            continue;
+/// Searches whose bounds are computed together: what the kernel's registers
+/// hold.
+const SIDE_BY_SIDE: usize = 4;
+
+/// The rows from `row` on that are set in `mask`.
+fn lanes(row: usize, mut mask: u64) -> impl Iterator<Item = u32> {
+    std::iter::from_fn(move || {
+        let lane = (mask != 0).then(|| mask.trailing_zeros())?;
+        mask &= mask - 1;
+        Some(row as u32 + lane)
+    })
+}
+
+impl Scan {
+    /// Scan one chunk for up to [`SIDE_BY_SIDE`] searches. Says whether any of
+    /// them is still wanted.
+    fn chunk(&self, unit: usize, searches: &[&Search], notes: &mut [Notes]) -> bool {
+        let first = unit * CHUNK_ROWS;
+        let mut admitted = [[0u64; CHUNK_BLOCKS]; SIDE_BY_SIDE];
+        let mut wanted = false;
+        for (s, admitted) in searches.iter().zip(&mut admitted) {
+            if s.wanted() {
+                wanted = true;
+                *admitted = s.rows.filter().chunk(first, s.committed);
+            }
         }
-        let mut keep = mask;
-        if let Some(chunk) = chunk
-            && mask.count_ones() >= MIN_BLOCK_ROWS
-        {
-            let mut out = [BlockBounds::ZERO];
-            let [reach] = chunk.bound(b, [&p.query], [top.floor()], &mut out);
-            keep &= reach;
-            let mut rest = keep;
+        if !wanted {
+            return false;
+        }
+        let chunk = self.sketch.chunks.get(unit);
+        for b in 0..CHUNK_BLOCKS {
+            let row = first + b * SIGN_ROWS;
+            // The searches worth bounding the whole block for.
+            let mut full = [0usize; SIDE_BY_SIDE];
+            let mut n = 0;
+            for (m, s) in searches.iter().enumerate() {
+                let mask = admitted[m][b];
+                if chunk.is_some() && mask.count_ones() >= MIN_BLOCK_ROWS {
+                    full[n] = m;
+                    n += 1;
+                } else {
+                    self.look(s, lanes(row, mask), &mut notes[m].work);
+                }
+            }
+            let Some(chunk) = chunk else { continue };
+            let mut at = 0;
+            while at < n {
+                let masks = |m: usize| admitted[m][b];
+                at += match &full[at..n] {
+                    &[i, j, k, l] => self.block(chunk, b, row, [i, j, k, l], searches, masks, notes),
+                    &[i, j, ..] => self.block(chunk, b, row, [i, j], searches, masks, notes),
+                    &[i] => self.block(chunk, b, row, [i], searches, masks, notes),
+                    [] => break,
+                };
+            }
+        }
+        true
+    }
+
+    /// Bound one block for the `M` searches at positions `which`; returns `M`.
+    #[allow(clippy::too_many_arguments)]
+    fn block<const M: usize>(
+        &self,
+        chunk: &Chunk,
+        b: usize,
+        row: usize,
+        which: [usize; M],
+        searches: &[&Search],
+        masks: impl Fn(usize) -> u64,
+        notes: &mut [Notes],
+    ) -> usize {
+        let mut out = [const { BlockBounds::ZERO }; M];
+        let queries = which.map(|m| &searches[m].prepared.query);
+        let floors = which.map(|m| searches[m].top.floor());
+        let reach = chunk.bound(b, queries, floors, &mut out);
+        for (i, &m) in which.iter().enumerate() {
+            let (s, notes) = (searches[m], &mut notes[m]);
+            let mut now = reach[i] & masks(m);
+            let mut rest = now;
             while rest != 0 {
                 let lane = rest.trailing_zeros() as usize;
                 rest &= rest - 1;
                 // A row without a code has an estimate that means nothing and
                 // an infinite upper bound; it can wait like the others.
-                if out[0].estimate[lane] < top.floor() {
-                    keep &= !(1 << lane);
-                    later.push(((first + b * SIGN_ROWS + lane) as u32, out[0].upper[lane]));
+                if out[i].estimate[lane] < s.top.floor() {
+                    now &= !(1 << lane);
+                    notes.later.push(((row + lane) as u32, out[i].upper[lane]));
                 }
             }
+            self.look(s, lanes(row, now), &mut notes.work);
         }
-        while keep != 0 {
-            let id = first + b * SIGN_ROWS + keep.trailing_zeros() as usize;
-            keep &= keep - 1;
-            look(inner, query, qc, id, committed, top, work);
-        }
+        M
     }
-}
 
-/// Take one row the 1-bit codes could not drop through the exact tiers.
-#[inline]
-fn look(
-    inner: &FlatIndexInner,
-    query: &[f32],
-    qc: &QueryCodes,
-    id: usize,
-    committed: usize,
-    top: &Top,
-    work: &mut Work,
-) {
-    work.looked += 1;
-    let floor = f64::from(top.floor());
-    let params = inner.params(id, committed);
-    if params.bounded() {
-        let d = qc.dot(inner.codes(id, committed));
-        let (_, hi) = qc.bounds(params, d);
-        if hi < floor {
-            return;
+    /// Take rows the 1-bit codes did not drop through the exact tiers.
+    ///
+    /// A tier at a time over all of them, not a row at a time: they are far
+    /// apart in the index, and most of the time would go into waiting for
+    /// each. Knowing the next ones lets their loads overlap.
+    fn look(&self, s: &Search, rows: impl Iterator<Item = u32>, work: &mut Work) {
+        let (inner, qc, committed) = (&self.inner, &s.qc, s.committed);
+        let Tiers { first, second, third } = &mut work.tiers;
+        first.clear();
+        second.clear();
+        third.clear();
+        first.extend(rows);
+        work.looked += first.len();
+        for (i, &id) in first.iter().enumerate() {
+            if let Some(&ahead) = first.get(i + LOOK_AHEAD) {
+                prefetch(inner.codes(ahead as usize, committed));
+            }
+            let params = inner.params(id as usize, committed);
+            if !params.bounded() {
+                third.push(id);
+                continue;
+            }
+            let d = qc.dot(inner.codes(id as usize, committed));
+            let (_, hi) = qc.bounds(params, d);
+            if hi >= f64::from(s.top.floor()) {
+                second.push((id, d));
+            }
         }
-        work.refined += 1;
-        let d2 = qc.dot(inner.refine_codes(id, committed));
-        let (_, hi) = qc.refined_bounds(params, d, inner.refine_params(id, committed), d2);
-        if hi < floor {
-            return;
+        work.refined += second.len();
+        for (i, &(id, d)) in second.iter().enumerate() {
+            if let Some(&(ahead, _)) = second.get(i + LOOK_AHEAD) {
+                prefetch(inner.refine_codes(ahead as usize, committed));
+            }
+            let id_ = id as usize;
+            let d2 = qc.dot(inner.refine_codes(id_, committed));
+            let (params, refine) = (inner.params(id_, committed), inner.refine_params(id_, committed));
+            let (_, hi) = qc.refined_bounds(params, d, refine, d2);
+            if hi >= f64::from(s.top.floor()) {
+                third.push(id);
+            }
+        }
+        work.rescored += third.len();
+        for (i, &id) in third.iter().enumerate() {
+            if let Some(&ahead) = third.get(i + 1) {
+                prefetch(inner.row(ahead as usize, committed));
+            }
+            s.top.offer(Hit {
+                score: dot(&s.query, inner.row(id as usize, committed)),
+                id,
+            });
         }
     }
-    work.rescored += 1;
-    top.offer(Hit {
-        score: dot(query, inner.row(id, committed)),
-        id: id as u32,
-    });
 }
 
 #[cfg(test)]
 mod tests {
     use std::num::NonZeroUsize;
-    use std::sync::atomic::AtomicBool;
-
-    use roaring::RoaringBitmap;
 
     use super::*;
     use crate::index::index::{FlatIndex, Ordinal, Reader, SearchResult, Writer};
@@ -713,11 +968,12 @@ mod tests {
             for _ in 0..queries {
                 let q = noise(d, &mut r);
                 let want = key(&reader.search_with(&q, k, None, None, &opts(Strategy::Exhaustive, 1)).unwrap().0);
-                let qc = QueryCodes::new(&q, inner.centers()).unwrap();
                 for (chance, wrong) in &mut wrong {
                     let p = prepare_at(inner, &q, k, n, *chance).unwrap();
                     let s = sample(inner, &q, &p, k, &filter, n);
-                    let (hits, _) = search(inner, &q, &qc, &p, &s, k, &filter, n, 1).unwrap();
+                    let qc = QueryCodes::new(&q, inner.centers()).unwrap();
+                    let search = Search::new(&q, qc, p, &s, k, Rows::default(), n);
+                    let (hits, _) = run(inner, search, Some(1)).unwrap().unwrap();
                     let got: Vec<(u32, u32)> = hits.iter().map(|h| (h.id, h.score.to_bits())).collect();
                     *wrong += usize::from(got != want);
                 }
@@ -866,5 +1122,107 @@ mod tests {
                 });
             }
         });
+    }
+
+    /// Searches with different filters, snapshots, `k`s and even different
+    /// sketches share scans, and each still gets exactly its own answer.
+    #[test]
+    fn searches_that_share_a_scan_each_get_their_own_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = Rng::from_seed(77);
+        let (n, d) = (24 * CHUNK_ROWS + 77, 64);
+        let data = rows(1, n, d, &mut r);
+        let (mut w, reader) = index(&dir, &data[..n / 2], n);
+        reader.extend_sketch(&all(n / 2), &|| false);
+        write(&mut w, &data[n / 2..], n / 2);
+        let shared = AtomicUsize::new(0);
+        let done = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            // Grows the sketch under the searches, then replaces it, rotation
+            // and all: searches of different sketches meet at the desk.
+            s.spawn(|| {
+                while !done.load(Ordering::Acquire) {
+                    reader.extend_sketch(&all(n), &|| false);
+                    std::thread::sleep(std::time::Duration::from_millis(3));
+                    reader.clear_sketch();
+                    reader.extend_sketch(&all(n / 2), &|| false);
+                }
+            });
+            let handles: Vec<_> = (0..16u64)
+                .map(|t| {
+                    let (reader, shared) = (reader.clone(), &shared);
+                    s.spawn(move || {
+                        let mut r = Rng::from_seed(500 + t);
+                        let live: Vec<u64> = (0..n / 64 + 1).map(|_| r.next() | r.next()).collect();
+                        let allowed: RoaringBitmap = (0..n as u32).filter(|i| i % (t as u32 + 2) == 0).collect();
+                        for i in 0..30usize {
+                            let q = noise(d, &mut r);
+                            let k = [1, 10, 200, usize::MAX][(i + t as usize) % 4];
+                            let l = (i % 2 == 0).then_some(&live[..]);
+                            let a = (i % 3 == 0).then_some(&allowed);
+                            let run = |strategy, threads| {
+                                let opts = SearchOptions { threads, strategy };
+                                reader.search_with(&q, k, l, a, &opts).unwrap()
+                            };
+                            let (got, stats) = run(Strategy::Sketched, None);
+                            assert_eq!(key(&got), key(&run(Strategy::Exhaustive, Some(1)).0), "t={t} i={i}");
+                            shared.fetch_max(stats.shared, Ordering::Relaxed);
+                        }
+                    })
+                })
+                .collect();
+            handles.into_iter().for_each(|h| h.join().unwrap());
+            done.store(true, Ordering::Release);
+        });
+        assert!(shared.load(Ordering::Relaxed) > 1, "nobody ever shared");
+        assert_eq!(Arc::strong_count(reader.inner_for_tests()), 2, "a helper still holds the index");
+    }
+
+    /// A search that is stopped leaves with the error, whether it is waiting,
+    /// being scanned for, or leading; the others on board are served.
+    #[test]
+    fn stopping_one_search_does_not_disturb_those_it_shares_with() {
+        use std::sync::atomic::AtomicU64;
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = Rng::from_seed(78);
+        let (n, d) = (16 * CHUNK_ROWS, 64);
+        let data = rows(1, n, d, &mut r);
+        let (_w, reader) = index(&dir, &data, n);
+        reader.extend_sketch(&all(n), &|| false);
+        let (stopped, served) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        std::thread::scope(|s| {
+            for t in 0..16u64 {
+                let (reader, stopped, served) = (reader.clone(), &stopped, &served);
+                s.spawn(move || {
+                    let mut r = Rng::from_seed(900 + t);
+                    let generation = Arc::new(AtomicU64::new(0));
+                    for i in 0..40 {
+                        let q = noise(d, &mut r);
+                        let run = |strategy| {
+                            let opts = SearchOptions { threads: None, strategy };
+                            reader.search_with(&q, 10, None, None, &opts)
+                        };
+                        // Odd callers have almost no time; some have none.
+                        let deadline = (t % 2 == 1)
+                            .then(|| Instant::now() + Duration::from_micros(r.next() % 1500 * (i % 4)));
+                        let watch = Watch::start(&generation, deadline);
+                        match crate::cancel::under(&watch, || run(Strategy::Sketched)) {
+                            Ok((got, _)) => {
+                                assert_eq!(key(&got), key(&run(Strategy::Exhaustive).unwrap().0));
+                                served.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Err(e) => {
+                                assert_eq!(t % 2, 1, "{e}");
+                                assert!(matches!(e, crate::Error::Interrupted { .. }), "{e}");
+                                stopped.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        assert!(stopped.load(Ordering::Relaxed) >= 80, "a quarter of the odd ones had no time at all");
+        assert!(served.load(Ordering::Relaxed) >= 8 * 40);
     }
 }

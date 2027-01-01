@@ -882,6 +882,12 @@ pub struct LiveSet {
     bits: Box<[u64]>,
 }
 
+impl AsRef<[u64]> for LiveSet {
+    fn as_ref(&self) -> &[u64] {
+        &self.bits
+    }
+}
+
 impl LiveSet {
     /// Build a snapshot of `live` labeled `version`.
     ///

@@ -649,10 +649,10 @@ impl Vm {
                     // happen not to match — and look entirely plausible.
                     let live = self.live_set(db, collection)?;
                     let hits = match filter {
-                        None => db.rank_rows(collection_id, &vector, k, &live, None),
+                        None => db.rank_rows(collection_id, &vector, k, live, None),
                         Some(reg) => {
                             let bitmap = self.bitmap(reg)?;
-                            db.rank_rows(collection_id, &vector, k, &live, Some(&bitmap))
+                            db.rank_rows(collection_id, &vector, k, live, Some(bitmap))
                         }
                     }
                     .map_err(ExecError::Engine)?;

@@ -219,6 +219,8 @@ pub(super) struct FlatIndexInner {
     centers: [OnceLock<Center>; MAX_CENTERS],
     /// 1-bit codes, in memory only; see `index::one_bit`.
     sketch: one_bit::Slot,
+    /// Where searches that use them meet to share a scan.
+    desk: one_bit::ScanDesk,
     /// High-water mark: `max(written ordinal) + 1`. THE publication point.
     count: AtomicU32,
 }
@@ -253,6 +255,10 @@ impl FlatIndexInner {
 
     pub(super) fn sketch(&self) -> &one_bit::Slot {
         &self.sketch
+    }
+
+    pub(super) fn desk(&self) -> &one_bit::ScanDesk {
+        &self.desk
     }
 
     /// The center slots, in order.
@@ -734,6 +740,7 @@ fn build(
         centers_offset: geometry.centers,
         centers,
         sketch: one_bit::Slot::default(),
+        desk: one_bit::ScanDesk::default(),
         count: AtomicU32::new(slot.count),
     });
     let writer = Writer {
@@ -1182,6 +1189,34 @@ impl Reader {
         allowed: Option<&RoaringBitmap>,
         opts: &SearchOptions,
     ) -> Result<(Vec<SearchResult>, SearchStats)> {
+        self.check_query(query, k)?;
+        let rows = || one_bit::Rows {
+            live: live.map(|l| Arc::new(l.to_vec()) as Arc<dyn AsRef<[u64]> + Send + Sync>),
+            allowed: allowed.map(|a| Arc::new(a.clone())),
+        };
+        search::run(&self.inner, query, k, &Filter { live, allowed }, rows, opts)
+    }
+
+    /// [`search_with`](Self::search_with) for a caller that owns its filters,
+    /// which saves copying them for other threads.
+    pub(crate) fn search_owned(
+        &self,
+        query: &[f32],
+        k: usize,
+        live: Arc<dyn AsRef<[u64]> + Send + Sync>,
+        allowed: Option<Arc<RoaringBitmap>>,
+        opts: &SearchOptions,
+    ) -> Result<(Vec<SearchResult>, SearchStats)> {
+        self.check_query(query, k)?;
+        let rows = one_bit::Rows {
+            live: Some(live),
+            allowed,
+        };
+        let filter = rows.filter();
+        search::run(&self.inner, query, k, &filter, || rows.clone(), opts)
+    }
+
+    fn check_query(&self, query: &[f32], k: usize) -> Result<()> {
         let dim = self.inner.dim.get();
         if query.len() != dim {
             return Err(Error::DimensionMismatch {
@@ -1192,7 +1227,7 @@ impl Reader {
         if k == 0 {
             return Err(Error::InvalidTopK { k });
         }
-        search::run(&self.inner, query, k, &Filter { live, allowed }, opts)
+        Ok(())
     }
 
     /// Rows that have no 1-bit codes yet, counting only whole chunks of them:
@@ -1217,7 +1252,7 @@ impl Reader {
     }
 
     #[cfg(test)]
-    pub(super) fn inner_for_tests(&self) -> &FlatIndexInner {
+    pub(super) fn inner_for_tests(&self) -> &Arc<FlatIndexInner> {
         &self.inner
     }
 

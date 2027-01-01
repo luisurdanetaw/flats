@@ -14,7 +14,7 @@ use std::io::Read;
 use std::num::NonZeroUsize;
 use std::time::Instant;
 
-use flats::index::index::FlatIndex;
+use flats::index::index::{FlatIndex, Reader};
 use flats::index::search::{SearchOptions, Strategy};
 
 const QUERIES: usize = 50;
@@ -22,6 +22,68 @@ const QUERIES: usize = 50;
 fn median(v: &mut [f64]) -> f64 {
     v.sort_by(f64::total_cmp);
     v[v.len() / 2]
+}
+
+/// Callers that each search as fast as they can: how many searches per second
+/// that makes, and how long one takes. "Apart": each caller scans for itself,
+/// on its own thread; "shared": the default.
+fn throughput(reader: &Reader, queries: &[&[f32]]) {
+    println!("concurrent callers, top 10:");
+    println!(
+        "{:>8} {:>12} {:>9} {:>12} {:>9} {:>9} {:>8}",
+        "callers", "apart /s", "p50 ms", "shared /s", "p50 ms", "p99 ms", "sharing"
+    );
+    for callers in [1usize, 2, 4, 8, 16, 32, 64] {
+        let run = |threads: Option<usize>| {
+            let opts = SearchOptions {
+                threads,
+                strategy: Strategy::Auto,
+            };
+            let started = Instant::now();
+            let time = std::time::Duration::from_millis(1200);
+            let parts: Vec<(Vec<f64>, usize)> = std::thread::scope(|s| {
+                let handles: Vec<_> = (0..callers)
+                    .map(|c| {
+                        let opts = &opts;
+                        s.spawn(move || {
+                            let (mut ms, mut shared) = (Vec::new(), 0);
+                            for q in queries.iter().cycle().skip(c * 7) {
+                                let t = Instant::now();
+                                if t - started > time {
+                                    break;
+                                }
+                                let (_, stats) =
+                                    reader.search_with(q, 10, None, None, opts).expect("search");
+                                ms.push(t.elapsed().as_secs_f64() * 1e3);
+                                shared += stats.shared;
+                            }
+                            (ms, shared)
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("caller"))
+                    .collect()
+            });
+            let seconds = started.elapsed().as_secs_f64();
+            let shared: usize = parts.iter().map(|p| p.1).sum();
+            let mut ms: Vec<f64> = parts.into_iter().flat_map(|p| p.0).collect();
+            let n = ms.len();
+            let p50 = median(&mut ms); // sorts
+            (
+                n as f64 / seconds,
+                p50,
+                ms[n * 99 / 100],
+                shared as f64 / n as f64,
+            )
+        };
+        let (apart, apart_p50, _, _) = run(Some(1));
+        let (shared, p50, p99, sharing) = run(None);
+        println!(
+            "{callers:>8} {apart:>12.0} {apart_p50:>9.2} {shared:>12.0} {p50:>9.2} {p99:>9.2} {sharing:>8.1}"
+        );
+    }
 }
 
 fn main() {
@@ -92,6 +154,10 @@ fn main() {
         "refined",
         "f32 rows"
     );
+    throughput(&reader, &queries);
+    if std::env::var_os("QUICK").is_some() {
+        return;
+    }
     for k in [10usize, 100] {
         for threads in [1usize, 8] {
             let run = |q: &[f32], strategy| {
