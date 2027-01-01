@@ -213,6 +213,7 @@ comparands, `INSERT` values, `SET` values, `NEAREST TO ?`, `TOP ?`.
 | `float` | FLOAT (must be finite) |
 | `str` | TEXT |
 | list / tuple / `array.array` / NumPy array of numbers | VECTOR, passed as binary floats |
+| NumPy number (`np.int64`, `np.float32`) | as the `int` or `float` it holds |
 
 `bool` and `None` are refused. A parameter can't stand for a collection or
 column name; `search` and `insert` check the names you pass and refuse

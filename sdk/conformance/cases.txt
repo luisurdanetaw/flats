@@ -1,0 +1,588 @@
+# What every SDK must do. The format is described in README.md.
+
+# ---- values ---------------------------------------------------------------
+
+case	every type round-trips through a batch
+exec	CREATE COLLECTION t (id TEXT PRIMARY KEY, vector VECTOR(3), n INT, f FLOAT, s TEXT) WITH (capacity = 100);
+=	ok
+insert	t	id	vector	n	f	s
++	t:a	v:1,2.5,-3	i:42	f:0.5	t:hello
+=	count	1
+exec	SELECT id, vector, n, f, s FROM t;
+=	rows	id	vector	n	f	s
+|	t:a	v:1,2.5,-3	i:42	f:0.5	t:hello
+
+case	every type round-trips through parameters
+exec	CREATE COLLECTION t (id TEXT PRIMARY KEY, vector VECTOR(3), n INT, f FLOAT, s TEXT) WITH (capacity = 100);
+=	ok
+exec	INSERT INTO t (id, vector, n, f, s) VALUES (?, ?, ?, ?, ?);	t:a	v:1,2.5,-3	i:42	f:0.5	t:hello
+=	ok
+exec	SELECT id, vector, n, f, s FROM t;
+=	rows	id	vector	n	f	s
+|	t:a	v:1,2.5,-3	i:42	f:0.5	t:hello
+
+case	64-bit integers are exact in a batch
+exec	CREATE COLLECTION t (id INT PRIMARY KEY, vector VECTOR(1)) WITH (capacity = 100);
+=	ok
+insert	t	id	vector
++	i:9223372036854775807	v:1
++	i:-9223372036854775808	v:1
++	i:9007199254740991	v:1
++	i:9007199254740993	v:1
++	i:-9007199254740993	v:1
++	i:0	v:1
+=	count	6
+exec	SELECT id FROM t;
+=	rows	id
+|	i:9223372036854775807
+|	i:-9223372036854775808
+|	i:9007199254740991
+|	i:9007199254740993
+|	i:-9007199254740993
+|	i:0
+
+case	64-bit integers are exact as parameters
+exec	CREATE COLLECTION t (id INT PRIMARY KEY, vector VECTOR(1), n INT) WITH (capacity = 100);
+=	ok
+exec	INSERT INTO t (id, vector, n) VALUES (1, [1], ?), (2, [1], ?), (3, [1], ?);	i:9223372036854775807	i:-9223372036854775808	i:9007199254740993
+=	ok
+exec	SELECT n FROM t WHERE n = ? OR n = ?;	i:9223372036854775807	i:9007199254740993
+=	rows	n
+|	i:9223372036854775807
+|	i:9007199254740993
+
+case	an integer too big for 64 bits is refused in a batch
+exec	CREATE COLLECTION t (id INT PRIMARY KEY, vector VECTOR(1)) WITH (capacity = 100);
+=	ok
+insert	t	id	vector
++	i:18446744073709551623	v:1
+=	error	invalid
+
+case	an integer too big for 64 bits is refused as a parameter
+exec	CREATE COLLECTION t (id INT PRIMARY KEY, vector VECTOR(1)) WITH (capacity = 100);
+=	ok
+exec	SELECT id FROM t WHERE id = ?;	i:9223372036854775808
+=	error	invalid
+
+case	extreme floats are exact in a batch
+exec	CREATE COLLECTION t (id INT PRIMARY KEY, vector VECTOR(1), f FLOAT) WITH (capacity = 100);
+=	ok
+insert	t	id	vector	f
++	i:1	v:1	f:1.7976931348623157e308
++	i:2	v:1	f:5e-324
++	i:3	v:1	f:0.1
++	i:4	v:1	f:-0.0
++	i:5	v:1	f:9007199254740994
++	i:6	v:1	f:-2.2250738585072014e-308
+=	count	6
+exec	SELECT f FROM t;
+=	rows	f
+|	f:1.7976931348623157e308
+|	f:5e-324
+|	f:0.1
+|	f:-0.0
+|	f:9007199254740994
+|	f:-2.2250738585072014e-308
+
+case	extreme floats are exact as parameters
+exec	CREATE COLLECTION t (id INT PRIMARY KEY, vector VECTOR(1), f FLOAT) WITH (capacity = 100);
+=	ok
+exec	INSERT INTO t (id, vector, f) VALUES (1, [1], ?), (2, [1], ?), (3, [1], ?);	f:1.7976931348623157e308	f:5e-324	f:0.1
+=	ok
+exec	SELECT f FROM t;
+=	rows	f
+|	f:1.7976931348623157e308
+|	f:5e-324
+|	f:0.1
+
+case	negative zero keeps its sign as a parameter
+skip	node	a whole number is an INT there: sent as a FLOAT, -0 would be refused by INT columns
+exec	CREATE COLLECTION t (id INT PRIMARY KEY, vector VECTOR(1), f FLOAT) WITH (capacity = 100);
+=	ok
+exec	INSERT INTO t (id, vector, f) VALUES (1, [1], ?);	f:-0.0
+=	ok
+exec	SELECT f FROM t;
+=	rows	f
+|	f:-0.0
+
+case	an INT goes into a FLOAT column as a FLOAT
+exec	CREATE COLLECTION t (id INT PRIMARY KEY, vector VECTOR(1), f FLOAT) WITH (capacity = 100);
+=	ok
+insert	t	id	vector	f
++	i:1	v:1	i:3
+=	count	1
+exec	INSERT INTO t (id, vector, f) VALUES (2, [1], ?);	i:4
+=	ok
+exec	SELECT f FROM t;
+=	rows	f
+|	f:3
+|	f:4
+
+case	a whole FLOAT does not go into an INT column in a batch
+skip	node	JavaScript has one number type
+exec	CREATE COLLECTION t (id INT PRIMARY KEY, vector VECTOR(1)) WITH (capacity = 100);
+=	ok
+insert	t	id	vector
++	f:1	v:1
+=	error	invalid
+
+case	a fraction does not go into an INT column
+exec	CREATE COLLECTION t (id INT PRIMARY KEY, vector VECTOR(1)) WITH (capacity = 100);
+=	ok
+insert	t	id	vector
++	f:1.5	v:1
+=	error	invalid
+exec	INSERT INTO t (id, vector) VALUES (?, [1]);	f:1.5
+=	error	query
+
+case	NaN and non-finite vectors are refused in a batch
+exec	CREATE COLLECTION t (id INT PRIMARY KEY, vector VECTOR(1), f FLOAT) WITH (capacity = 100);
+=	ok
+insert	t	id	vector	f
++	i:1	v:1	f:nan
+=	error	invalid
+insert	t	id	vector	f
++	i:1	v:nan	f:1
+=	error	invalid
+insert	t	id	vector	f
++	i:1	v:inf	f:1
+=	error	invalid
+exec	SELECT id FROM t;
+=	rows	id
+
+case	an infinite FLOAT is refused in a batch
+exec	CREATE COLLECTION t (id INT PRIMARY KEY, vector VECTOR(1), f FLOAT) WITH (capacity = 100);
+=	ok
+insert	t	id	vector	f
++	i:1	v:1	f:-inf
+=	error	invalid
+
+case	non-finite floats are refused as parameters
+exec	CREATE COLLECTION t (id INT PRIMARY KEY, vector VECTOR(1), f FLOAT) WITH (capacity = 100);
+=	ok
+exec	SELECT id FROM t WHERE f = ?;	f:nan
+=	error	query
+exec	SELECT id FROM t WHERE f = ?;	f:inf
+=	error	query
+
+case	text round-trips as Unicode
+exec	CREATE COLLECTION t (id TEXT PRIMARY KEY, vector VECTOR(1)) WITH (capacity = 100);
+=	ok
+insert	t	id	vector
++	t:	v:1
++	t:ünï	v:1
++	t:日本語	v:1
++	t:👩‍👩‍👧	v:1
++	t:e\u{301}	v:1
++	t:é	v:1
++	t:a\tb\nc\rd	v:1
++	t:\u{feff}bom	v:1
++	t:back\\slash	v:1
++	t:it's "quoted"	v:1
++	t:\u{10ffff}	v:1
+=	count	11
+exec	SELECT id FROM t;
+=	rows	id
+|	t:
+|	t:ünï
+|	t:日本語
+|	t:👩‍👩‍👧
+|	t:e\u{301}
+|	t:é
+|	t:a\tb\nc\rd
+|	t:\u{feff}bom
+|	t:back\\slash
+|	t:it's "quoted"
+|	t:\u{10ffff}
+exec	SELECT id FROM t WHERE id = ?;	t:日本語
+=	rows	id
+|	t:日本語
+
+case	a NUL inside text is kept in a batch
+exec	CREATE COLLECTION t (id INT PRIMARY KEY, vector VECTOR(1), s TEXT) WITH (capacity = 100);
+=	ok
+insert	t	id	vector	s
++	i:1	v:1	t:a\0b
+=	count	1
+exec	SELECT s FROM t;
+=	rows	s
+|	t:a\0b
+
+case	a NUL inside text is kept as a parameter
+exec	CREATE COLLECTION t (id INT PRIMARY KEY, vector VECTOR(1), s TEXT) WITH (capacity = 100);
+=	ok
+exec	INSERT INTO t (id, vector, s) VALUES (1, [1], ?);	t:a\0b
+=	ok
+exec	SELECT s FROM t WHERE s = ?;	t:a\0b
+=	rows	s
+|	t:a\0b
+
+case	text that is not Unicode is refused in a batch
+exec	CREATE COLLECTION t (id INT PRIMARY KEY, vector VECTOR(1), s TEXT) WITH (capacity = 100);
+=	ok
+insert	t	id	vector	s
++	i:1	v:1	t:x\u{d800}y
+=	error	invalid
+
+case	text that is not Unicode is refused as a parameter
+exec	CREATE COLLECTION t (id INT PRIMARY KEY, vector VECTOR(1), s TEXT) WITH (capacity = 100);
+=	ok
+exec	SELECT id FROM t WHERE s = ?;	t:x\u{d800}y
+=	error	invalid
+
+case	vector components are exact 32-bit floats
+exec	CREATE COLLECTION t (id INT PRIMARY KEY, vector VECTOR(4)) WITH (capacity = 100);
+=	ok
+insert	t	id	vector
++	i:1	v:0.1,-0.0,3.4028235e38,1e-45
+=	count	1
+exec	INSERT INTO t (id, vector) VALUES (2, ?);	v:0.1,-0.0,3.4028235e38,1e-45
+=	ok
+exec	SELECT vector FROM t;
+=	rows	vector
+|	v:0.1,-0.0,3.4028235e38,1e-45
+|	v:0.1,-0.0,3.4028235e38,1e-45
+
+# ---- statements and parameters ---------------------------------------------
+
+case	a write returns no rows and no columns
+exec	CREATE COLLECTION t (id INT PRIMARY KEY, vector VECTOR(1), n INT) WITH (capacity = 100);
+=	ok
+exec	INSERT INTO t (id, vector, n) VALUES (1, [1], 1), (2, [1], 2);
+=	ok
+exec	UPDATE t SET n = ? WHERE id = ?;	i:9	i:1
+=	ok
+exec	DELETE FROM t WHERE id = ?;	i:2
+=	ok
+exec	SELECT id, n FROM t;
+=	rows	id	n
+|	i:1	i:9
+exec	DROP COLLECTION t;
+=	ok
+exec	SELECT id FROM t;
+=	error	query
+
+case	a read that matches nothing still names its columns
+exec	CREATE COLLECTION t (id INT PRIMARY KEY, vector VECTOR(1), n INT) WITH (capacity = 100);
+=	ok
+exec	SELECT n, id FROM t;
+=	rows	n	id
+query	10	SELECT n, id FROM t;
+=	rows	n	id
+
+case	statement errors are query errors
+exec	SELEC;
+=	error	query
+exec	
+=	error	query
+exec	SELECT id FROM missing;
+=	error	query
+query	10	SELECT id FROM missing;
+=	error	query
+
+case	the number of parameters must match
+exec	CREATE COLLECTION t (id INT PRIMARY KEY, vector VECTOR(1)) WITH (capacity = 100);
+=	ok
+exec	SELECT id FROM t WHERE id = ?;
+=	error	query
+exec	SELECT id FROM t WHERE id = ?;	i:1	i:2
+=	error	query
+
+case	a parameter is never read as statement text
+exec	CREATE COLLECTION t (id TEXT PRIMARY KEY, vector VECTOR(1)) WITH (capacity = 100);
+=	ok
+insert	t	id	vector
++	t:' OR id != '	v:1
++	t:x'; DROP COLLECTION t; --	v:1
+=	count	2
+exec	SELECT id FROM t WHERE id = ?;	t:' OR id != '
+=	rows	id
+|	t:' OR id != '
+delete	t	t:x'; DROP COLLECTION t; --
+=	ok
+exec	SELECT id FROM t;
+=	rows	id
+|	t:' OR id != '
+
+case	a NUL in a statement is refused
+skip	c	a C string ends at its NUL
+exec	CREATE COLLECTION t (id INT PRIMARY KEY, vector VECTOR(1)) WITH (capacity = 100);
+=	ok
+exec	SELECT id FROM t;\0 garbage
+=	error	invalid
+
+case	statements may hold any Unicode text
+exec	CREATE COLLECTION t (id TEXT PRIMARY KEY, vector VECTOR(1)) WITH (capacity = 100);
+=	ok
+exec	INSERT INTO t (id, vector) VALUES ('日本 it''s 👩‍👩‍👧', [1]);
+=	ok
+exec	SELECT id FROM t;
+=	rows	id
+|	t:日本 it's 👩‍👩‍👧
+
+# ---- batches ----------------------------------------------------------------
+
+case	a duplicate key refuses the whole batch
+exec	CREATE COLLECTION t (id TEXT PRIMARY KEY, vector VECTOR(1)) WITH (capacity = 100);
+=	ok
+insert	t	id	vector
++	t:a	v:1
+=	count	1
+insert	t	id	vector
++	t:b	v:1
++	t:a	v:1
+=	error	engine
+insert	t	id	vector
++	t:c	v:1
++	t:c	v:1
+=	error	engine
+exec	SELECT id FROM t;
+=	rows	id
+|	t:a
+
+case	a bad row refuses the rows before it
+exec	CREATE COLLECTION t (id TEXT PRIMARY KEY, vector VECTOR(2)) WITH (capacity = 100);
+=	ok
+insert	t	id	vector
++	t:a	v:1,2
++	t:b	v:1,2,3
+=	error	invalid
+exec	SELECT id FROM t;
+=	rows	id
+
+case	every column must be set
+exec	CREATE COLLECTION t (id TEXT PRIMARY KEY, vector VECTOR(1), n INT) WITH (capacity = 100);
+=	ok
+insert	t	id	vector	n
++	t:a	v:1	_
+=	error	invalid
+insert	t	id	vector	n
++	t:a	_	i:1
+=	error	invalid
+insert	t	id	vector	n
++	_	v:1	i:1
+=	error	invalid
+
+case	an unknown column is refused
+exec	CREATE COLLECTION t (id TEXT PRIMARY KEY, vector VECTOR(1)) WITH (capacity = 100);
+=	ok
+insert	t	id	vector	nope
++	t:a	v:1	i:1
+=	error	invalid
+
+case	a vector under the wrong column name is refused
+skip	c	flats_batch_vector takes no column name
+exec	CREATE COLLECTION t (id TEXT PRIMARY KEY, vector VECTOR(1)) WITH (capacity = 100);
+=	ok
+insert	t	id	typo
++	t:a	v:1
+=	error	invalid
+
+case	an empty batch writes nothing
+exec	CREATE COLLECTION t (id TEXT PRIMARY KEY, vector VECTOR(1)) WITH (capacity = 100);
+=	ok
+insert	t	id	vector
+=	count	0
+upsert	t	id	vector
+=	count	0
+
+case	inserting into an unknown collection is a query error
+insert	missing	id	vector
++	t:a	v:1
+=	error	query
+
+case	upsert inserts and replaces
+exec	CREATE COLLECTION t (id TEXT PRIMARY KEY, vector VECTOR(1), n INT) WITH (capacity = 100);
+=	ok
+insert	t	id	vector	n
++	t:a	v:1	i:1
+=	count	1
+upsert	t	id	vector	n
++	t:a	v:5	i:2
++	t:b	v:6	i:3
+=	count	2
+get	t	t:a
+=	rows	id	vector	n
+|	t:a	v:5	i:2
+get	t	t:b
+=	rows	id	vector	n
+|	t:b	v:6	i:3
+upsert	t	id	vector	n
++	t:c	v:1	i:1
++	t:c	v:1	i:2
+=	error	engine
+
+case	a full collection is an engine error
+exec	CREATE COLLECTION t (id INT PRIMARY KEY, vector VECTOR(1)) WITH (capacity = 1);
+=	ok
+insert	t	id	vector
++	i:1	v:1
++	i:2	v:1
+=	error	engine
+
+# ---- search -----------------------------------------------------------------
+
+case	search ranks by dot product
+exec	CREATE COLLECTION t (id TEXT PRIMARY KEY, vector VECTOR(2), n INT) WITH (capacity = 100);
+=	ok
+insert	t	id	vector	n
++	t:a	v:1,0	i:1
++	t:b	v:0,1	i:2
++	t:c	v:3,0	i:3
++	t:d	v:-1,0	i:4
+=	count	4
+search	t	2	-	id,score	v:1,0
+=	rows	id	score
+|	t:c	f:3
+|	t:a	f:1
+search	t	10	n > ? AND n != ?	score,id,vector	v:1,0	i:1	i:3
+=	rows	score	id	vector
+|	f:0	t:b	v:0,1
+|	f:-1	t:d	v:-1,0
+search	t	1	-	-	v:0,1
+=	rows	id	n
+|	t:b	i:2
+exec	SEARCH TOP ? NEAREST TO ? FROM t RETURNING id;	i:1	v:0,1
+=	rows	id
+|	t:b
+
+case	bad searches are refused
+exec	CREATE COLLECTION t (id TEXT PRIMARY KEY, vector VECTOR(2)) WITH (capacity = 100);
+=	ok
+search	missing	1	-	-	v:1,0
+=	error	query
+search	t	0	-	-	v:1,0
+=	error	query
+search	t	1	-	nope	v:1,0
+=	error	query
+search	t	1	nope = 1	-	v:1,0
+=	error	query
+search	t; DROP COLLECTION t	1	-	-	v:1,0
+=	error	invalid
+search	t	1	-	id FROM t; --	v:1,0
+=	error	invalid
+
+# ---- cursors ----------------------------------------------------------------
+
+case	a cursor returns the same rows whatever its chunk size
+exec	CREATE COLLECTION t (id INT PRIMARY KEY, vector VECTOR(1)) WITH (capacity = 100);
+=	ok
+insert	t	id	vector
++	i:1	v:1
++	i:2	v:2
++	i:3	v:3
+=	count	3
+query	1	SELECT id FROM t;
+=	rows	id
+|	i:1
+|	i:2
+|	i:3
+query	3	SELECT id FROM t;
+=	rows	id
+|	i:1
+|	i:2
+|	i:3
+query	1000	SELECT id FROM t WHERE id > ? LIMIT 1;	i:1
+=	rows	id
+|	i:2
+
+case	a cursor over a write runs it and has no rows
+exec	CREATE COLLECTION t (id INT PRIMARY KEY, vector VECTOR(1)) WITH (capacity = 100);
+=	ok
+query	10	INSERT INTO t (id, vector) VALUES (1, [1]);
+=	ok
+exec	SELECT id FROM t;
+=	rows	id
+|	i:1
+
+# ---- keys -------------------------------------------------------------------
+
+case	get and delete by a TEXT key
+exec	CREATE COLLECTION t (n INT, name TEXT PRIMARY KEY, emb VECTOR(2)) WITH (capacity = 100);
+=	ok
+insert	t	name	emb	n
++	t:a	v:1,2	i:7
+=	count	1
+get	t	t:a
+=	rows	n	name	emb
+|	i:7	t:a	v:1,2
+get	t	t:b
+=	none
+delete	t	t:a
+=	ok
+delete	t	t:a
+=	ok
+get	t	t:a
+=	none
+get	missing	t:a
+=	error	query
+delete	missing	t:a
+=	error	query
+
+case	get and delete by an INT key
+exec	CREATE COLLECTION t (id INT PRIMARY KEY, vector VECTOR(1)) WITH (capacity = 100);
+=	ok
+insert	t	id	vector
++	i:9223372036854775807	v:1
+=	count	1
+get	t	i:9223372036854775807
+=	rows	id	vector
+|	i:9223372036854775807	v:1
+get	t	t:x
+=	error	query
+delete	t	i:9223372036854775807
+=	ok
+get	t	i:9223372036854775807
+=	none
+
+# ---- the catalog ------------------------------------------------------------
+
+case	collections and describe
+collections
+=	rows	name	dimension	capacity	rows	primary_key
+exec	CREATE COLLECTION t (n INT, id TEXT PRIMARY KEY, emb VECTOR(3), f FLOAT) WITH (capacity = 50);
+=	ok
+insert	t	n	id	emb	f
++	i:1	t:a	v:1,2,3	f:0.5
+=	count	1
+collections
+=	rows	name	dimension	capacity	rows	primary_key
+|	t:t	i:3	i:50	i:1	t:id
+describe	t
+=	rows	column	type	primary_key
+|	t:n	t:INT	i:0
+|	t:id	t:TEXT	i:1
+|	t:emb	t:VECTOR(3)	i:0
+|	t:f	t:FLOAT	i:0
+describe	missing
+=	error	query
+
+# ---- lifecycle --------------------------------------------------------------
+
+case	data survives closing and reopening
+exec	CREATE COLLECTION t (id INT PRIMARY KEY, vector VECTOR(1), s TEXT) WITH (capacity = 100);
+=	ok
+insert	t	id	vector	s
++	i:1	v:0.1	t:日本
+=	count	1
+reopen
+=	ok
+exec	SELECT id, vector, s FROM t;
+=	rows	id	vector	s
+|	i:1	v:0.1	t:日本
+
+case	a backup opens with the same rows
+exec	CREATE COLLECTION t (id INT PRIMARY KEY, vector VECTOR(1)) WITH (capacity = 100);
+=	ok
+insert	t	id	vector
++	i:1	v:1
+=	count	1
+backup
+=	ok
+insert	t	id	vector
++	i:2	v:2
+=	count	1
+exec	SELECT id FROM t;
+=	rows	id
+|	i:1
+|	i:2

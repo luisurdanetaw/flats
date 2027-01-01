@@ -44,6 +44,9 @@ class AsyncCursor:
         self.columns = cursor.columns
         self._buffer = []
         self._at = 0
+        # The chunk being read. Cancelling an await doesn't stop the thread, so
+        # the next read takes this chunk rather than losing its rows.
+        self._pending = None
 
     @property
     def closed(self):
@@ -51,18 +54,31 @@ class AsyncCursor:
 
     def close(self):
         self._buffer, self._at = [], 0
+        self._pending = None
         self._cursor.close()
 
     def __aiter__(self):
         return self
 
     async def __anext__(self):
-        if self._at >= len(self._buffer):
-            if self._cursor.closed:
-                raise StopAsyncIteration
-            self._buffer, self._at = await _in_thread(self._cursor._take_chunk), 0
-            if not self._buffer:
-                raise StopAsyncIteration
+        while self._at >= len(self._buffer):
+            if self._pending is None:
+                if self._cursor.closed:
+                    raise StopAsyncIteration
+                loop = asyncio.get_running_loop()
+                self._pending = loop.run_in_executor(None, self._cursor._take_chunk)
+            pending = self._pending
+            try:
+                rows = await asyncio.shield(pending)
+            except asyncio.CancelledError:
+                raise
+            except BaseException:
+                if self._pending is pending:
+                    self._pending = None
+                raise
+            if self._pending is pending:  # not closed, nor taken by another task
+                self._pending = None
+                self._buffer, self._at = rows, 0
         row = self._buffer[self._at]
         self._at += 1
         return row
