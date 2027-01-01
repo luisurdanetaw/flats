@@ -143,6 +143,31 @@ rows or queries knowing it.
 On data the tier cannot help with (a sample of 2,048 rows says so), the two
 passes above run instead.
 
+#### Shared scans (`desk.rs`, `crew.rs`)
+
+Concurrent searches compete for memory bandwidth, and they all read the same
+codes. So 1-bit searches of one index meet at its `Desk`, which works like
+group commit: a search that finds nobody scanning starts at once; those that
+arrive meanwhile queue, and when the scan ends the first of them leads the next
+one for up to 32. Nobody waits for company.
+
+- **What is shared** is the pass over the codes, with bounds computed for up to
+  four searches side by side. Everything that decides an answer stays with its
+  search: snapshot, filter, `k`, threshold, and failure probability (each
+  search's bound of 10⁻¹² holds on its own).
+- **Who may share:** only searches whose codes come from the same rotation. One
+  that began just after a rebuild waits for the next scan.
+- **Stopping:** each search checks its own interrupt and deadline, both in the
+  queue and, per 1,024 rows, on board. A stopped search leaves; the others go
+  on. A leader that leaves passes the lead on.
+- **A panic** in a scan reaches the search that led it; the others run again by
+  themselves with the 4-bit codes.
+
+The `crew` is the process's pool of helper threads: started when needed, never
+more than the hardware has, gone after five idle seconds. A helper holds the
+index only while it works, so closing and compaction never wait for an idle
+one. Strict and exhaustive searches still start their own threads.
+
 #### When codes do not pay
 
 On some data the bounds rule out almost nothing (near-duplicate rows, or

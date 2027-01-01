@@ -157,9 +157,18 @@ VM, ~34 GB/s), top-10, over real text embeddings, median of 50 queries
 
 | Collection | Default | Strict | Plain scan |
 |---|---|---|---|
-| 110k × 1,536 (OpenAI ada-002) | 1.6 ms | 4.2 ms | 22 ms |
-| 300k × 768 (InstructorXL) | 1.8 ms | 5.3 ms | 30 ms |
-| 1M × 768 (InstructorXL) | 4.5 ms | 15.5 ms | 100 ms |
+| 110k × 1,536 (OpenAI ada-002) | 1.5 ms | 4.2 ms | 22 ms |
+| 300k × 768 (InstructorXL) | 1.6 ms | 5.2 ms | 30 ms |
+| 1M × 768 (InstructorXL) | 4.2 ms | 15.5 ms | 100 ms |
+
+Searches that arrive together share one pass over the codes. With 32 callers
+searching non-stop, the same machine answers:
+
+| Collection | Searches/s, shared | Each on its own | Median wait, shared |
+|---|---|---|---|
+| 110k × 1,536 | 5,200 | 2,400 | 6 ms |
+| 300k × 768 | 3,800 | 1,700 | 7 ms |
+| 1M × 768 | 1,800 | 390 | 15 ms |
 
 1M × 768 takes ~3.9 GB on disk, and 108 MB of memory for the 1-bit codes.
 Vectors of independent random numbers, which no real model produces, gain

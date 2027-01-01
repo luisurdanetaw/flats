@@ -1249,7 +1249,7 @@ mod tests {
             Arc::new((0..n / 64 + 1).map(|_| r.next()).collect::<Vec<u64>>());
         let odd: Arc<RoaringBitmap> = Arc::new((0..n as u32).filter(|i| i % 2 == 1).collect());
         // (k, rows in the index when it began, its sketch, its filters)
-        let mut plans = vec![
+        let mut plans = [
             (1usize, few, &short, Rows::default()),
             (300, n, &long, Rows::default()),
             (10, n, &short, Rows { live: Some(Arc::clone(&bits)), allowed: None }),

@@ -326,9 +326,9 @@ text embeddings:
 
 | Collection | 1-bit codes (default) | Strict |
 |---|---|---|
-| 110,000 × 1,536 (OpenAI ada-002) | 1.6 ms | 4.2 ms |
-| 300,000 × 768 (InstructorXL) | 1.8 ms | 5.3 ms |
-| 1,000,000 × 768 (InstructorXL) | 4.5 ms | 15.5 ms |
+| 110,000 × 1,536 (OpenAI ada-002) | 1.5 ms | 4.2 ms |
+| 300,000 × 768 (InstructorXL) | 1.6 ms | 5.2 ms |
+| 1,000,000 × 768 (InstructorXL) | 4.2 ms | 15.5 ms |
 
 **The 1-bit codes** are for collections of at least 32,768 rows and 64 to 4,096
 dimensions:
@@ -353,8 +353,13 @@ floor.
 
 - **Filter when you can.** A `WHERE` matching 10% of rows searched 1M rows in
   ~4 ms (strict).
-- **Throughput** stops scaling past a few concurrent searches: they compete
-  for memory bandwidth.
+- **Search from many threads at once.** Searches of one collection that arrive
+  while another is running wait for it, then share one pass over the 1-bit
+  codes, up to 32 at a time. At 1M × 768 that is about 1,800 searches a second
+  from 32 callers, where a single caller gets about 220. Each waits longer: a
+  median of 15 ms instead of 4. Sharing changes no answer, and a timeout or an
+  interrupt stops only the searches it is meant for. Strict searches do not
+  share.
 - **Smaller dimensions are proportionally faster.** A 384-dim model searches
   twice as fast as a 768-dim one.
 - Flats suits collections up to around a million vectors at interactive

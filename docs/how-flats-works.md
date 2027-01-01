@@ -243,6 +243,15 @@ PASS 0, very cheap, 64 rows at a time, several threads:
 - **How can 1 bit be enough?** It never decides the answer, only who is clearly out. The random rotation turns each row's error into plain luck, and luck over hundreds of dimensions is predictable.
 - **Want zero chance?** `set_strict_search(true)` uses only the two passes above.
 - **In memory only,** about 108 bytes per row at 768 dimensions. Built when a search first needs it (about 10 s for 1M rows), and again after an open or a compaction. Searches meanwhile use the 4-bit codes.
+- **Searches share the work.** Most of the time goes into reading the codes, and one reading can serve many searches:
+
+```
+search A arrives   → nobody is scanning: starts at once
+B, C, D arrive     → A is still scanning: they wait
+A is done          → B leads one scan for B, C and D together (up to 32)
+```
+
+  Nobody waits for company, so a lone search loses nothing. Each search keeps its own snapshot, filter, `k` and timeout. At 1M × 768, 32 callers get about 1,800 searches a second instead of 390.
 - **Random numbers don't benefit,** real embeddings do. A sample decides per search.
 
 More on the two passes:
@@ -404,6 +413,7 @@ Everything random prints its seed, and the seed replays the workload.
 | compaction | `src/engine/compact.rs` |
 | vector file, lock-free reads | `src/index/index.rs` |
 | 1-bit search, its bound and the proof | `src/index/one_bit.rs`, `sketch.rs` |
+| sharing scans, helper threads | `src/index/desk.rs`, `crew.rs` |
 | two-pass search, 4-bit codes | `src/index/search.rs`, `quant.rs` |
 | WHERE bitmaps, snapshots | `src/metadata/index.rs` |
 | row values | `src/metadata/tuples.rs` |
