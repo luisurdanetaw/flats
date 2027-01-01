@@ -10,6 +10,7 @@
 //!       cargo bench --bench search_file`
 //! Without `FLATS_BENCH_VECTORS` it does nothing.
 
+use std::io::Read;
 use std::num::NonZeroUsize;
 use std::time::Instant;
 
@@ -32,44 +33,53 @@ fn main() {
         .expect("FLATS_BENCH_DIM")
         .parse()
         .expect("FLATS_BENCH_DIM is a number");
-    let data: Vec<f32> = std::fs::read(&path)
-        .expect("read vectors")
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|b| f32::from_le_bytes(*b))
-        .collect();
-    let rows: Vec<&[f32]> = data.chunks_exact(dim).collect();
-    let (rows, queries) = rows.split_at(rows.len() - QUERIES);
+    // Streamed, so that a file as large as memory works: only the queries and
+    // one batch are held.
+    let bytes_per_row = dim * 4;
+    let mut file = std::fs::File::open(&path).expect("open vectors");
+    let total = file.metadata().expect("metadata").len() as usize / bytes_per_row;
+    let rows = total - QUERIES;
+    let mut read = |n: usize| -> Vec<f32> {
+        let mut bytes = vec![0u8; n * bytes_per_row];
+        file.read_exact(&mut bytes).expect("read vectors");
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
+            .collect()
+    };
 
     let dir = tempfile::tempdir().expect("tempdir");
     let (mut w, reader) = FlatIndex::create(
         &dir.path().join("v.idx"),
         NonZeroUsize::new(dim).expect("dim"),
-        rows.len(),
+        rows,
     )
     .expect("create");
-    for (c, chunk) in rows.chunks(10_000).enumerate() {
-        let batch: Vec<(u64, &[f32])> = chunk
-            .iter()
+    let mut at = 0;
+    while at < rows {
+        let some = read((rows - at).min(10_000));
+        let batch: Vec<(u64, &[f32])> = some
+            .chunks_exact(dim)
             .enumerate()
-            .map(|(i, v)| ((c * 10_000 + i) as u64, *v))
+            .map(|(i, v)| ((at + i) as u64, v))
             .collect();
         w.write_many(&batch).expect("write");
+        at += batch.len();
     }
+    let queries = read(QUERIES);
+    let queries: Vec<&[f32]> = queries.chunks_exact(dim).collect();
     w.sync().expect("sync");
     let started = Instant::now();
-    reader.extend_sketch(&vec![u64::MAX; rows.len().div_ceil(64)], &|| false);
+    reader.extend_sketch(&vec![u64::MAX; rows.div_ceil(64)], &|| false);
     let (sketched, bytes) = reader.sketch_size();
     println!(
         "1-bit codes: {sketched} rows, {:.0} MB, built in {:.1} s",
         bytes as f64 / 1e6,
         started.elapsed().as_secs_f64()
     );
-    println!(
-        "{path}: {} rows x {dim}, {QUERIES} held-out queries",
-        rows.len()
-    );
+    println!("{path}: {rows} rows x {dim}, {QUERIES} held-out queries");
     println!(
         "{:>5} {:>7} {:>13} {:>11} {:>9} {:>9} {:>8} {:>8} {:>8}",
         "k",
@@ -101,7 +111,7 @@ fn main() {
             let (mut full, mut two, mut one) = (Vec::new(), Vec::new(), Vec::new());
             let (mut looked, mut refined, mut rescored) = (Vec::new(), Vec::new(), Vec::new());
             let mut sketched = 0;
-            for q in queries {
+            for q in &queries {
                 let (a, want, _) = run(q, Strategy::Exhaustive);
                 let (b, strict, _) = run(q, Strategy::Strict);
                 let (c, auto, stats) = run(q, Strategy::Auto);

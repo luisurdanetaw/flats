@@ -385,7 +385,7 @@ impl Frame {
                 offset,
             }
         };
-        for (line, eight) in block.chunks_exact_mut(SIGN_ROWS).zip(y.chunks_exact(8)) {
+        for (line, eight) in block.as_chunks_mut::<SIGN_ROWS>().0.iter_mut().zip(y.as_chunks::<8>().0) {
             line[lane] = eight
                 .iter()
                 .enumerate()
@@ -440,7 +440,7 @@ impl SketchQuery {
         // then add up to `Σ ±p`, in steps, offset by half the range per
         // dimension.
         let mut table = vec![0u8; levels.len() * 4];
-        for (entries, l) in table.chunks_exact_mut(16).zip(levels.chunks_exact(4)) {
+        for (entries, l) in table.as_chunks_mut::<16>().0.iter_mut().zip(levels.as_chunks::<4>().0) {
             for (n, entry) in entries.iter_mut().enumerate() {
                 *entry = l
                     .iter()
@@ -625,8 +625,11 @@ mod tests {
         }
     }
 
-    /// Row and query pairs picked to be awkward, as (row, query, center).
-    fn awkward(dim: usize) -> Vec<(&'static str, Vec<f32>, Vec<f32>, Vec<f32>)> {
+    /// (what it is, row, query, center)
+    type Pair = (&'static str, Vec<f32>, Vec<f32>, Vec<f32>);
+
+    /// Row and query pairs picked to be awkward.
+    fn awkward(dim: usize) -> Vec<Pair> {
         let mut r = Rng::from_seed(99);
         let axis = |i: usize, v: f32| {
             let mut a = vec![0f32; dim];
@@ -733,6 +736,60 @@ mod tests {
         });
         all.sort_by_key(|(i, _)| *i);
         all.into_iter().map(|(_, t)| t).collect()
+    }
+
+    /// The other half of the slack, on its own: for a row that its code
+    /// describes perfectly, the only error is the rounding of the query, and
+    /// that too may pass the bound at most a fraction `delta` of the time.
+    /// (For ordinary rows it is hidden by the row's own, larger error.)
+    #[test]
+    fn rounding_the_query_is_covered_by_itself() {
+        let dim = 64;
+        let mut rng = Rng::from_seed(31);
+        let f = frame(dim, 17, vec![0.0; dim]);
+        // Rows the rotation turns into exactly ±1 in every coordinate.
+        let signs: Vec<Vec<f32>> = (0..8)
+            .map(|_| (0..dim).map(|_| if rng.next() & 1 == 1 { 1.0 } else { -1.0 }).collect())
+            .collect();
+        let rows: Vec<Vec<f32>> = signs
+            .iter()
+            .map(|s| {
+                let column = |j: usize| (0..dim).map(|i| f.rotation.matrix[i * dim + j] * s[i]).sum();
+                (0..dim).map(column).collect()
+            })
+            .collect();
+        let chunk = f.encode(|i| rows.get(i).map(|r| &r[..]));
+        assert!(chunk.rows[0].spread[..8].iter().all(|&s| s < 1e-2), "the code is the whole row");
+        let (queries, tries) = (20, 500);
+        for (delta, tight) in [(0.3f64, true), (0.05, false), (0.005, false)] {
+            let (mut failures, mut error, mut square, mut predicted) = (0usize, 0f64, 0f64, 0f64);
+            for _ in 0..queries {
+                let q = gaussian(dim, &mut rng);
+                for _ in 0..tries {
+                    let query = SketchQuery::new(&f, &q, delta, &mut rng).unwrap();
+                    let mut out = [BlockBounds::ZERO];
+                    chunk.bound(0, [&query], [0.0], &mut out);
+                    for (lane, x) in rows.iter().enumerate() {
+                        let (estimate, upper, score) =
+                            (out[0].estimate[lane], out[0].upper[lane], dot(&q, x));
+                        failures += usize::from(upper < score);
+                        error += f64::from(estimate - score);
+                        square += f64::from(estimate - score).powi(2);
+                        predicted += (f64::from(upper - estimate) / (-2.0 * delta.ln()).sqrt()).powi(2);
+                    }
+                }
+            }
+            let n = (queries * tries * rows.len()) as f64;
+            let allowed = delta * n;
+            assert!(failures as f64 <= allowed + 4.0 * allowed.sqrt(), "delta {delta}: {failures} of {n}");
+            if tight {
+                // Right on average, and with the spread the bound assumes, or
+                // less: half to all of it.
+                let deviation = (square / n).sqrt();
+                assert!((error / n).abs() < 6.0 * deviation / n.sqrt(), "biased by {}", error / n);
+                assert!(square < predicted && square > 0.2 * predicted, "{square} against {predicted}");
+            }
+        }
     }
 
     /// At the real setting, nothing may ever fail.
