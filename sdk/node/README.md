@@ -287,6 +287,8 @@ db.setStatementTimeout(2000);   // stop any statement running longer than 2 s
 db.setStatementTimeout(null);   // off again (the default)
 
 db.interrupt();                 // stop everything running right now
+
+db.setStrictSearch(true);       // never miss a row, not even 1 search in a trillion; ~3x slower on large collections
 ```
 
 A stopped statement throws (or rejects with) `flats.InterruptedError`, and

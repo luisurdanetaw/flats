@@ -69,6 +69,8 @@ export class Database {
   interrupt(): void;
   /** Stop statements running longer than `ms`; null disables. */
   setStatementTimeout(ms: number | null): void;
+  /** `true`: no search may miss a row, not even one in a trillion. Slower. */
+  setStrictSearch(strict: boolean): void;
 }
 
 /** Rows of one statement, read lazily on the thread pool: use `for await`. */
@@ -98,6 +100,8 @@ export class AsyncDatabase {
   backup(dest: string): Promise<void>;
   interrupt(): void;
   setStatementTimeout(ms: number | null): void;
+  /** `true`: no search may miss a row, not even one in a trillion. Slower. */
+  setStrictSearch(strict: boolean): void;
 }
 
 /** Open (creating if missing) a database; resolves to an AsyncDatabase. */

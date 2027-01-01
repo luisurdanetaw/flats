@@ -385,6 +385,17 @@ class Database {
     call(native.setStatementTimeout, this._handle(), ms === null ? -1 : Math.floor(ms));
   }
 
+  /**
+   * With `true`, searches rule rows out only by bounds that hold in every
+   * case. By default, searches of large collections first use a faster bound
+   * that makes at most one search in a trillion miss a row of its answer;
+   * scores and order are exact either way. Until the database is closed.
+   */
+  setStrictSearch(strict) {
+    if (typeof strict !== 'boolean') throw new TypeError('strict must be a boolean');
+    call(native.setStrictSearch, this._handle(), strict ? 1 : 0);
+  }
+
   /** Write a consistent copy into `dest` (absent or empty). Restore with `new Database(dest)`. */
   backup(dest) {
     if (typeof dest !== 'string') throw new TypeError('dest must be a string');
@@ -635,6 +646,18 @@ class AsyncDatabase {
     if (this._db === null) throw new FlatsError('database is closed', 1);
     if (ms !== null && (typeof ms !== 'number' || !(ms >= 0))) throw new TypeError('ms must be a non-negative number or null');
     call(native.setStatementTimeout, this._db, ms === null ? -1 : Math.floor(ms));
+  }
+
+  /**
+   * With `true`, searches rule rows out only by bounds that hold in every
+   * case. By default, searches of large collections first use a faster bound
+   * that makes at most one search in a trillion miss a row of its answer;
+   * scores and order are exact either way. Until the database is closed.
+   */
+  setStrictSearch(strict) {
+    if (this._db === null) throw new FlatsError('database is closed', 1);
+    if (typeof strict !== 'boolean') throw new TypeError('strict must be a boolean');
+    call(native.setStrictSearch, this._db, strict ? 1 : 0);
   }
 
   /** Write a consistent copy into `dest`. */

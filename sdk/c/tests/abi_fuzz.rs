@@ -347,6 +347,7 @@ fn sequence(seed: u64) {
                         flats_set_statement_timeout_ms(db, *rng.pick(&[-1, 0, 1, 1000])),
                         &what,
                     );
+                    check(flats_set_strict_search(db, *rng.pick(&[0, 1, -7])), &what);
                 }
                 13 if !results.is_empty() => {
                     let i = rng.below(results.len() as u64) as usize;

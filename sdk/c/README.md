@@ -228,6 +228,14 @@ A stopped statement returns `FLATS_ERR_INTERRUPTED`, and nothing it would
 have written is written. `flats_interrupt` is safe from any thread, for
 example a watchdog thread, and only reaches statements already running.
 
+Searches of large collections use a bound that lets at most one search in a
+trillion miss a row of its answer, in exchange for about 3x the speed. To rule
+that out too:
+
+```c
+flats_set_strict_search(db, 1);            /* 0 is the default */
+```
+
 ## Upsert and schema introspection
 
 `flats_batch_upsert(b, &n)` commits a batch like `flats_batch_commit`, but a

@@ -200,6 +200,13 @@ int flats_interrupt(flats_db *db);
  * statements started after the call. */
 int flats_set_statement_timeout_ms(flats_db *db, int64_t ms);
 
+/* Nonzero: searches rule rows out only by bounds that hold in every case.
+ * Zero (the default): searches of large collections first use a faster bound
+ * that makes at most one search in 10^12 miss a row of its answer; scores and
+ * order are exact either way. Applies to searches started after the call,
+ * until the database is closed. */
+int flats_set_strict_search(flats_db *db, int strict);
+
 /* Hard caps, independent of any setting: a WHERE may nest parentheses at most
  * 64 deep and hold at most 4096 comparisons (FLATS_ERR_QUERY beyond); a
  * collection may declare at most 65536 dimensions and reserve at most 4 TiB of

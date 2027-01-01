@@ -174,6 +174,7 @@ def _declare(lib):
         "flats_backup": (c_int, [db_p, c_char_p]),
         "flats_interrupt": (c_int, [db_p]),
         "flats_set_statement_timeout_ms": (c_int, [db_p, ctypes.c_int64]),
+        "flats_set_strict_search": (c_int, [db_p, c_int]),
         "flats_query": (
             c_int,
             [db_p, c_char_p, ctypes.POINTER(_Param), c_size, ctypes.POINTER(ctypes.POINTER(_Cursor))],
@@ -662,6 +663,15 @@ class Database:
         ms = -1 if seconds is None else int(seconds * 1000)
         with self._use() as db:
             _check(_lib.flats_set_statement_timeout_ms(db, ms))
+
+    def set_strict_search(self, strict):
+        """With ``True``, searches rule rows out only by bounds that hold in
+        every case. By default, searches of large collections first use a
+        faster bound that makes at most one search in a trillion miss a row of
+        its answer; scores and order are exact either way. Applies to searches
+        started after the call, until the database is closed."""
+        with self._use() as db:
+            _check(_lib.flats_set_strict_search(db, 1 if strict else 0))
 
     def backup(self, dest):
         """Write a consistent copy into ``dest`` (absent or an empty

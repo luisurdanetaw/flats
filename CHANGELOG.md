@@ -51,7 +51,7 @@ follow [docs/versioning.md](docs/versioning.md).
   15.5 ms. The codes are built in memory in the background (about 108 bytes a
   row at 768 dimensions); nothing on disk changes. At most one search in 10¹²
   can miss a row that belongs in its answer; `Db::set_strict_search(true)`
-  keeps to bounds that cannot fail.
+  (and its counterpart in every SDK) keeps to bounds that cannot fail.
 - **Search is ~6× faster at 1M random vectors, and still exact.** How much
   real embeddings gain depends on the model: about 5× on both 300k × 768
   InstructorXL and 110k × 1536 OpenAI ada-002. It scans 4-bit

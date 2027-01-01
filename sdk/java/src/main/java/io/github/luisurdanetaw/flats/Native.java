@@ -65,6 +65,8 @@ final class Native {
             bind("flats_interrupt", FunctionDescriptor.of(JAVA_INT, ADDRESS));
     private static final MethodHandle SET_STATEMENT_TIMEOUT_MS =
             bind("flats_set_statement_timeout_ms", FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_LONG));
+    private static final MethodHandle SET_STRICT_SEARCH =
+            bind("flats_set_strict_search", FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT));
     private static final MethodHandle RESULT_COLUMN_COUNT =
             bind("flats_result_column_count", FunctionDescriptor.of(JAVA_LONG, ADDRESS));
     private static final MethodHandle RESULT_COLUMN_NAME =
@@ -256,6 +258,14 @@ final class Native {
     static int setStatementTimeoutMs(MemorySegment db, long ms) {
         try {
             return (int) SET_STATEMENT_TIMEOUT_MS.invokeExact(db, ms);
+        } catch (Throwable t) {
+            throw unexpected(t);
+        }
+    }
+
+    static int setStrictSearch(MemorySegment db, int strict) {
+        try {
+            return (int) SET_STRICT_SEARCH.invokeExact(db, strict);
         } catch (Throwable t) {
             throw unexpected(t);
         }

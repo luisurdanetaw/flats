@@ -342,8 +342,10 @@ dimensions:
   **at most one search in a trillion misses a row** it should have returned.
   Scores and order are always exact.
 
-**Strict search** (`Db::set_strict_search(true)`) uses only bounds that cannot
-fail, and no memory for 1-bit codes. It applies until the database is closed.
+**Strict search** uses only bounds that cannot fail, and no memory for 1-bit
+codes. Turn it on with `set_strict_search(True)` in Python,
+`setStrictSearch(true)` in Node and Java, `flats_set_strict_search(db, 1)` in C
+or `Db::set_strict_search(true)` in Rust. It applies until the database is closed.
 
 On a machine with more memory bandwidth than the one measured (about
 34 GB/s), it is proportionally faster: the scan of the codes is the

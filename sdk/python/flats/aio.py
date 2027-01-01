@@ -129,3 +129,7 @@ class AsyncDatabase:
     def set_timeout(self, seconds):
         """See :meth:`flats.Database.set_timeout`."""
         self._db.set_timeout(seconds)
+
+    def set_strict_search(self, strict):
+        """See :meth:`flats.Database.set_strict_search`."""
+        self._db.set_strict_search(strict)

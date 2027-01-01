@@ -434,6 +434,19 @@ public final class Database implements AutoCloseable {
     }
 
     /**
+     * Chooses whether searches may rule rows out only by bounds that hold in
+     * every case. By default, searches of large collections first use a faster
+     * bound that makes at most one search in a trillion miss a row of its
+     * answer; scores and order are exact either way. Applies to searches
+     * started after the call, until the database is closed.
+     *
+     * @param strict {@code true} to allow only bounds that cannot fail
+     */
+    public void setStrictSearch(boolean strict) {
+        call(db -> Native.setStrictSearch(db, strict ? 1 : 0));
+    }
+
+    /**
      * Writes a consistent copy of the database while it stays open. Restore it
      * by opening the copy.
      *
