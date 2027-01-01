@@ -887,8 +887,8 @@ mod tests {
                 assert_eq!(alone, keep[m]);
                 assert_eq!(one[0].upper, all[m].upper);
                 assert_eq!(one[0].estimate, all[m].estimate);
-                for lane in 0..SIGN_ROWS {
-                    assert_eq!(alone >> lane & 1 == 1, one[0].upper[lane] >= floors[m]);
+                for (lane, &upper) in one[0].upper.iter().enumerate() {
+                    assert_eq!(alone >> lane & 1 == 1, upper >= floors[m]);
                 }
             }
         }
