@@ -129,4 +129,26 @@ describe('async lifecycle', () => {
     await assert.rejects(flats.open(file), flats.FlatsError);
     fs.rmSync(dir, { recursive: true, force: true });
   });
+
+  test('closing or returning an iterator while a chunk read is in flight does not crash', async () => {
+    const dir = tmpdir();
+    const db = await flats.open(path.join(dir, 'db'));
+    await db.execute(SCHEMA);
+    await db.insert('docs', rows(20_000));
+    for (let i = 0; i < 50; i++) {
+      const it = await db.query('SELECT id, year FROM docs;', [], { chunkRows: 10_000 });
+      for (let j = 0; j < 10_000; j++) await it.next();
+      const read = it.next(); // loads the second chunk on the thread pool
+      if (i % 2 === 0) {
+        it.close();
+      } else {
+        await it.return();
+      }
+      assert.equal(it.closed, true);
+      const res = await read;
+      assert.equal(res.done, true);
+    }
+    await db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
 });
