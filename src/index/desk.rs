@@ -326,11 +326,68 @@ mod tests {
                 });
             }
         });
-        for n in [&left, &failed, &done] {
-            assert!(n.load(Ordering::Relaxed) > 0, "every outcome should have come up");
-        }
+        // How often each happens depends on the machine's timer: the next test
+        // makes sure of every one.
+        let all = [&left, &failed, &done].map(|n| n.load(Ordering::Relaxed));
+        assert_eq!(all.iter().sum::<usize>(), 24 * 60, "{all:?}");
         let queue = desk.queue();
         assert!(!queue.busy && queue.waiting.is_empty());
+    }
+
+    /// The same outcomes, none left to chance: while one scan is held up, a
+    /// search gives up, and the two behind it share a scan that panics.
+    #[test]
+    fn one_leaves_and_two_share_a_scan_that_panics() {
+        let desk = Numbers::default();
+        let waiting = |n: usize| {
+            while desk.queue().waiting.len() != n {
+                std::thread::yield_now();
+            }
+        };
+        let (started, begun) = std::sync::mpsc::channel();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        std::thread::scope(|s| {
+            let desk = &desk;
+            let first = s.spawn(move || {
+                let scan = |b: &[Arc<Ticket<u64, u64>>]| {
+                    started.send(()).unwrap();
+                    held.recv().unwrap();
+                    doubled(b)
+                };
+                desk.share(1, |_, _| true, scan, never)
+            });
+            begun.recv().unwrap();
+
+            let unused = |_: &[Arc<Ticket<u64, u64>>]| -> Vec<u64> { panic!("it never led") };
+            assert_eq!(desk.share(2, |_, _| true, unused, || Err(())), Err(()));
+            assert!(desk.queue().waiting.is_empty(), "it left the queue");
+
+            let pair = [3, 4].map(|x| {
+                s.spawn(move || {
+                    let scan = |b: &[Arc<Ticket<u64, u64>>]| -> Vec<u64> {
+                        assert_eq!(b.len(), 2);
+                        std::panic::panic_any("as told")
+                    };
+                    catch_unwind(AssertUnwindSafe(|| desk.share(x, |_, _| true, scan, never)))
+                })
+            });
+            waiting(2);
+            release.send(()).unwrap();
+            assert_eq!(first.join().unwrap(), Ok(Some(2)));
+            let mut led = 0;
+            for p in pair {
+                match p.join().unwrap() {
+                    Err(panic) => {
+                        assert_eq!(panic.downcast_ref(), Some(&"as told"));
+                        led += 1;
+                    }
+                    Ok(got) => assert_eq!(got, Ok(None)),
+                }
+            }
+            assert_eq!(led, 1);
+        });
+        assert_eq!(desk.share(5, |_, _| true, doubled, never), Ok(Some(10)));
+        assert!(!desk.queue().busy);
     }
 
     /// The oldest waiting search is never passed over for good, even when it
