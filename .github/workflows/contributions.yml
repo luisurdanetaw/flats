@@ -1,0 +1,33 @@
+name: Contributions
+
+# Holds outside pull requests to CONTRIBUTING.md.
+#
+# pull_request_target, so that it also runs for a first-time contributor without
+# an approval. That event has the base repository's token, so this job must never
+# check out or run the pull request's code: the checkout below is main's.
+on:
+  pull_request_target:
+    types: [opened, edited, reopened, synchronize, labeled, unlabeled]
+
+permissions:
+  contents: read
+  issues: read
+  pull-requests: read
+
+concurrency:
+  group: contributions-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: follows CONTRIBUTING.md
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - run: python3 .github/scripts/check_pr.py
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
