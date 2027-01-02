@@ -760,6 +760,9 @@ fn a_write_that_cannot_be_taken_back_halts_the_log() {
 #[test]
 #[cfg(not(windows))] // there, a pointer file commits a compaction
 fn a_compaction_that_fails_between_its_renames_loses_nothing() {
+    if std::env::var_os("FLATS_POINTER_FLIP").is_some() {
+        return; // nor here
+    }
     let _g = serial();
     let cases: [(&'static str, bool, Option<&str>); 5] = [
         ("compact.sync_set_aside", false, None),

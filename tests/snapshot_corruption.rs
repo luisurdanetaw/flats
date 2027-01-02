@@ -83,7 +83,21 @@ fn search_ids(db: &Db) -> Vec<i64> {
 }
 
 fn store(dir: &Path, file: &str) -> std::path::PathBuf {
-    dir.join("collection-0").join(file)
+    home(dir).join(file)
+}
+
+/// Where collection 0 lives: a compaction either renames the new directory
+/// into place, or (on Windows) leaves it under its own name.
+fn home(dir: &Path) -> std::path::PathBuf {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| {
+            p.is_dir()
+                && p.file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with("collection-0.gen-"))
+        })
+        .unwrap_or_else(|| dir.join("collection-0"))
 }
 
 fn damage(path: &Path) {
@@ -453,8 +467,14 @@ fn a_crash_after_a_salvage_brings_nothing_back() {
                 damage(&store(dir.path(), "metadata.snap"));
                 damage(&store(dir.path(), "tuples.snap"));
             }
-            "everything" => std::fs::remove_dir_all(dir.path().join("collection-0")).unwrap(),
+            "everything" => std::fs::remove_dir_all(home(dir.path())).unwrap(),
             one => damage(&store(dir.path(), one)),
+        }
+        if lost == "everything" && dir.path().join("collection-0.current").exists() {
+            // The pointer names a directory that is gone: not even salvage
+            // guesses past that.
+            assert!(salvage(dir.path()).is_err());
+            continue;
         }
         let db = salvage(dir.path()).unwrap();
         let mut expect = ids(&db);
@@ -701,7 +721,6 @@ fn several_damaged_files_never_open_with_rows_missing() {
         }
         for mask in 0..16u32 {
             let dir = tempfile::tempdir().unwrap();
-            std::fs::create_dir(dir.path().join("collection-0")).unwrap();
             for (path, bytes) in tree(golden.path()) {
                 let to = dir.path().join(path.strip_prefix(golden.path()).unwrap());
                 std::fs::create_dir_all(to.parent().unwrap()).unwrap();
