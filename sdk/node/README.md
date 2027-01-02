@@ -212,6 +212,9 @@ comparands, `INSERT` values, `SET` values, `NEAREST TO ?`, `TOP ?`.
 | `string` | TEXT |
 | `Array`, `Float32Array`, `Float64Array` of numbers | VECTOR, passed as binary floats |
 
+`-0` is a whole number, so as a parameter it is sent as the INT 0 and loses its
+sign. `insert` and `upsert` keep it.
+
 Booleans, `null`, `undefined` and objects are refused. A parameter can't
 stand for a collection or column name; `search` and `insert` check the names
 you pass and refuse anything that isn't a plain identifier.

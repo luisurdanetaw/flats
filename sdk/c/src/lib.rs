@@ -902,10 +902,10 @@ impl flats_batch {
             )));
         }
         if let Value::Float(f) = value
-            && f.is_nan()
+            && !f.is_finite()
         {
             return Err(Fail::invalid(format!(
-                "column {column:?}: NaN is not a value"
+                "column {column:?}: {f} is not a value"
             )));
         }
         self.values[id as usize] = Some(value);

@@ -197,6 +197,7 @@ def _declare(lib):
         "flats_batch_text": (c_int, [batch_p, c_char_p, ctypes.c_char_p, c_size]),
         "flats_batch_end_row": (c_int, [batch_p]),
         "flats_batch_len": (c_size, [batch_p]),
+        "flats_batch_column_type": (c_int, [batch_p, c_char_p]),
         "flats_batch_commit": (c_int, [batch_p, size_p]),
         "flats_batch_upsert": (c_int, [batch_p, size_p]),
         "flats_collections": (c_int, [db_p, ctypes.POINTER(res_p)]),
@@ -223,7 +224,16 @@ def _check(rc):
 def _utf8(s, what):
     if not isinstance(s, str):
         raise TypeError(f"{what} must be str, not {type(s).__name__}")
+    if "\0" in s:  # C would read only what comes before it
+        raise InvalidArgumentError(f"{what} holds a NUL")
     return s.encode("utf-8")
+
+
+def _int64(value, what):
+    """``value``, checked: ctypes would keep the low 64 bits of a larger one."""
+    if not -(2**63) <= value < 2**63:
+        raise InvalidArgumentError(f"{what}: {value} does not fit in 64 bits")
+    return value
 
 
 def version():
@@ -302,6 +312,12 @@ class Cursor:
 
     def __init__(self, handle, chunk_rows):
         self._cur = handle
+        # flats.aio reads on a worker thread and closes from the event loop's.
+        # The C cursor must not be used by two threads at once, nor freed under
+        # a read: a close during one leaves the freeing to it.
+        self._idle = threading.Condition()
+        self._reading = False
+        self._closed = False
         self._chunk_rows = chunk_rows
         self._buffer = []
         self._at = 0
@@ -311,29 +327,48 @@ class Cursor:
         self.columns = self._columns
 
     def _fill(self):
-        res = ctypes.POINTER(_Result)()
-        _check(_lib.flats_cursor_next(self._cur, self._chunk_rows, ctypes.byref(res)))
+        with self._idle:
+            self._idle.wait_for(lambda: not self._reading)
+            if self._closed:
+                return
+            self._reading = True
+        rows = []
         try:
-            columns, rows = _columns_and_rows(res)
+            res = ctypes.POINTER(_Result)()
+            _check(_lib.flats_cursor_next(self._cur, self._chunk_rows, ctypes.byref(res)))
+            try:
+                columns, rows = _columns_and_rows(res)
+            finally:
+                _lib.flats_result_free(res)
+            self._columns = tuple(columns)
         finally:
-            _lib.flats_result_free(res)
-        self._columns = tuple(columns)
-        self._buffer, self._at = rows, 0
+            with self._idle:
+                self._reading = False
+                closed = self._closed
+                if not closed:
+                    self._buffer, self._at = rows, 0
+                self._idle.notify_all()
+            if closed:
+                self._release()
         if not rows:
             self._release()
 
     @property
     def closed(self):
-        return self._cur is None
+        return self._closed
 
     def close(self):
-        """Release the cursor. Idempotent; iteration then simply ends."""
-        self._buffer, self._at = [], 0
+        """Release the cursor. Idempotent; iteration then simply ends. Never
+        waits: a read running on another thread releases it when done."""
         self._release()
+        self._buffer, self._at = [], 0
 
     def _release(self):
-        cur, self._cur = self._cur, None
-        self._done = True
+        with self._idle:
+            self._closed = self._done = True
+            if self._reading:
+                return
+            cur, self._cur = self._cur, None
         if cur:
             _lib.flats_cursor_free(cur)
 
@@ -394,11 +429,12 @@ def _params(values):
     arr = (_Param * len(values))()
     keep = []
     for i, v in enumerate(values):
+        v = _plain(v)
         p = arr[i]
         if isinstance(v, bool) or v is None:
             raise InvalidArgumentError(f"parameter {i}: {v!r} is not a V-SQL value")
         if isinstance(v, int):
-            p.type, p.int_value = _INT, v
+            p.type, p.int_value = _INT, _int64(v, f"parameter {i}")
         elif isinstance(v, float):
             p.type, p.float_value = _FLOAT, v
         elif isinstance(v, str):
@@ -428,9 +464,19 @@ def _float32_buffer(value):
 
 
 def _is_vector(value):
+    if hasattr(value, "__array_interface__"):  # NumPy, without importing it
+        return getattr(value, "ndim", None) == 1
     return isinstance(value, (Sequence, memoryview)) and not isinstance(
         value, (str, bytes, bytearray)
     ) or hasattr(value, "typecode")
+
+
+def _plain(value):
+    """A NumPy scalar (``np.int64``, ``np.float32``) as the Python value it
+    holds; anything else as it is."""
+    if hasattr(value, "__array_interface__") and getattr(value, "ndim", None) == 0:
+        return value.item()
+    return value
 
 
 # ---------------------------------------------------------------------------
@@ -687,15 +733,20 @@ class Database:
             raise TypeError(f"each row must be a mapping, not {type(row).__name__}")
         lib = _lib
         for column, value in row.items():
+            value = _plain(value)
+            name = _utf8(column, "column name")
             if _is_vector(value):
+                # The C call takes no name for the vector, so a misspelled one
+                # would otherwise be accepted.
+                if lib.flats_batch_column_type(batch, name) != _VECTOR:
+                    raise InvalidArgumentError(f"column {column!r} does not take a vector")
                 buf = _float32_buffer(value)
                 _check(lib.flats_batch_vector(batch, buf, len(buf)))
                 continue
-            name = _utf8(column, "column name")
             if isinstance(value, bool):
                 raise InvalidArgumentError(f"column {column!r}: bool is not a V-SQL value")
             if isinstance(value, int):
-                _check(lib.flats_batch_int(batch, name, value))
+                _check(lib.flats_batch_int(batch, name, _int64(value, f"column {column!r}")))
             elif isinstance(value, float):
                 _check(lib.flats_batch_float(batch, name, value))
             elif isinstance(value, str):

@@ -429,20 +429,25 @@ class AsyncRowIterator {
     this.columns = columns;
     this._buffer = rows;
     this._at = 0;
+    this._closed = false;
+    this._pending = null;
     if (rows.length === 0) this._release();
   }
 
   get closed() {
-    return this._cursor === null;
+    return this._closed || this._cursor === null;
   }
 
   close() {
+    this._closed = true;
     this._buffer = [];
     this._at = 0;
     this._release();
   }
 
   _release() {
+    this._closed = true;
+    if (this._pending) return;
     const cursor = this._cursor;
     this._cursor = null;
     if (cursor) native.cursorFree(cursor);
@@ -450,29 +455,44 @@ class AsyncRowIterator {
 
   async next() {
     for (;;) {
+      if (this._closed || this._cursor === null) return { value: undefined, done: true };
       if (this._at < this._buffer.length) return { value: this._buffer[this._at++], done: false };
-      if (this._cursor === null) return { value: undefined, done: true };
       // One chunk at a time: a cursor is used by one thread at a time.
-      if (this._pending) await this._pending;
-      else {
-        this._pending = callAsync(native.cursorNextAsync, this._cursor, this._chunkRows);
+      if (this._pending) {
+        await this._pending.catch(() => {});
+      } else {
+        const cursor = this._cursor;
+        this._pending = callAsync(native.cursorNextAsync, cursor, this._chunkRows);
         try {
           const [, rows] = await this._pending;
+          if (this._closed) return { value: undefined, done: true };
           this._buffer = rows;
           this._at = 0;
-          if (rows.length === 0) this._release();
+          if (rows.length === 0) {
+            this._pending = null;
+            this._release();
+            return { value: undefined, done: true };
+          }
         } catch (e) {
+          const wasClosed = this._closed;
+          this._pending = null;
           this._release(); // as in RowIterator
+          if (wasClosed) return { value: undefined, done: true };
           throw e;
         } finally {
-          this._pending = null;
+          if (this._pending !== null) {
+            this._pending = null;
+            if (this._closed) this._release();
+          }
         }
       }
     }
   }
 
   async return() {
+    const pending = this._pending;
     this.close();
+    if (pending) await pending.catch(() => {});
     return { value: undefined, done: true };
   }
 

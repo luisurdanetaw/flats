@@ -1,0 +1,128 @@
+name: SDK fuzz
+
+# Close, interrupt and abandon databases under load (fuzz/sdk_stress.sh, nightly),
+# and random workloads through every SDK (fuzz/sdk_diff.sh): C, Python, Node and
+# Java must all give the C API's answers.
+#
+#   * every pull request: a few workloads;
+#   * nightly, and on demand: four shards on seeds no other night used.
+#
+# The nightly starts after the one in fuzz.yml, so the two don't compete for
+# runners. A failure uploads the workloads and, nightly, opens one issue per SDK
+# that failed (fuzz/sdk_report.sh).
+
+on:
+  pull_request:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+    inputs:
+      seeds:
+        description: "Workloads per shard"
+        default: "300"
+
+concurrency:
+  group: sdk-fuzz-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  sdks:
+    name: SDK workloads (${{ matrix.shard }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(github.event_name == 'pull_request' && '[0]' || '[0, 1, 2, 3]') }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install stable toolchain
+        run: rustup update stable --no-self-update && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 25
+          cache: maven
+          cache-dependency-path: sdk/java/pom.xml
+      - name: Same answers from every SDK
+        env:
+          SEEDS: ${{ github.event_name == 'pull_request' && '10' || github.event.inputs.seeds || '300' }}
+        run: |
+          export FLATS_SIM_SEED_BASE=$(( (${{ github.run_number }} * 4 + ${{ matrix.shard }}) * 100000 ))
+          echo "seeds from $FLATS_SIM_SEED_BASE"
+          fuzz/sdk_diff.sh "$SEEDS" 400
+      - name: upload what failed
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdk-failures-workloads-${{ matrix.shard }}
+          path: target/sdk-failures
+          if-no-files-found: ignore
+      - name: upload the workloads
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdk-workloads-${{ matrix.shard }}
+          path: target/sdk-workloads
+          if-no-files-found: ignore
+
+  lifecycle:
+    name: SDK lifecycle stress
+    # The ordinary SDK jobs in ci.yml already run a few rounds on every PR.
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install stable toolchain
+        run: rustup update stable --no-self-update && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 25
+          cache: maven
+          cache-dependency-path: sdk/java/pom.xml
+      - name: Close, interrupt and abandon under load
+        run: FLATS_STRESS_SEED=$(( ${{ github.run_number }} * 100000 )) fuzz/sdk_stress.sh 1000
+      - name: upload what failed
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdk-failures-lifecycle
+          path: target/sdk-stress-failures
+          if-no-files-found: ignore
+
+  report:
+    name: open issues for nightly failures
+    needs: [sdks, lifecycle]
+    if: failure() && github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: failures
+          pattern: sdk-failures-*
+      - name: one issue per SDK that failed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: fuzz/sdk_report.sh failures "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"

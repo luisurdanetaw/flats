@@ -83,10 +83,10 @@ unsafe extern "C" {
         data: *mut *mut c_void,
     ) -> napi_status;
     fn napi_typeof(env: napi_env, value: napi_value, result: *mut i32) -> napi_status;
-    fn napi_get_value_string_utf8(
+    fn napi_get_value_string_utf16(
         env: napi_env,
         value: napi_value,
-        buf: *mut c_char,
+        buf: *mut u16,
         bufsize: usize,
         result: *mut usize,
     ) -> napi_status;
@@ -332,11 +332,12 @@ unsafe fn type_of(env: napi_env, v: napi_value) -> Js<i32> {
     Ok(t)
 }
 
-/// A JS string as a NUL-terminated C string.
+/// A JS string. Read as UTF-16, because N-API's UTF-8 reader puts U+FFFD in
+/// place of a lone surrogate, which would store a different text.
 ///
 /// # Safety
 /// See the section note.
-unsafe fn get_cstring(env: napi_env, v: napi_value, what: &str) -> Js<CString> {
+unsafe fn get_string(env: napi_env, v: napi_value, what: &str) -> Js<String> {
     // SAFETY: see the section note.
     if unsafe { type_of(env, v) }? != NAPI_STRING {
         return Err(Throw::Type(format!("{what} must be a string")));
@@ -344,26 +345,32 @@ unsafe fn get_cstring(env: napi_env, v: napi_value, what: &str) -> Js<CString> {
     let mut len = 0;
     // SAFETY: a NULL buffer asks for the length only.
     napi(
-        unsafe { napi_get_value_string_utf8(env, v, ptr::null_mut(), 0, &mut len) },
-        "napi_get_value_string_utf8",
+        unsafe { napi_get_value_string_utf16(env, v, ptr::null_mut(), 0, &mut len) },
+        "napi_get_value_string_utf16",
     )?;
-    let mut buf = vec![0u8; len + 1];
+    let mut buf = vec![0u16; len + 1];
     let mut written = 0;
-    // SAFETY: `buf` has room for `len` bytes plus the NUL N-API writes.
+    // SAFETY: `buf` has room for `len` units plus the NUL N-API writes.
     napi(
-        unsafe {
-            napi_get_value_string_utf8(
-                env,
-                v,
-                buf.as_mut_ptr().cast::<c_char>(),
-                len + 1,
-                &mut written,
-            )
-        },
-        "napi_get_value_string_utf8",
+        unsafe { napi_get_value_string_utf16(env, v, buf.as_mut_ptr(), len + 1, &mut written) },
+        "napi_get_value_string_utf16",
     )?;
     buf.truncate(written);
-    CString::new(buf)
+    String::from_utf16(&buf).map_err(|_| {
+        Throw::Flats(
+            FLATS_ERR_INVALID_ARGUMENT,
+            format!("{what} is not valid Unicode (it holds a lone surrogate)"),
+        )
+    })
+}
+
+/// A JS string as a NUL-terminated C string.
+///
+/// # Safety
+/// See the section note.
+unsafe fn get_cstring(env: napi_env, v: napi_value, what: &str) -> Js<CString> {
+    // SAFETY: see the section note.
+    CString::new(unsafe { get_string(env, v, what) }?)
         .map_err(|_| Throw::Flats(FLATS_ERR_INVALID_ARGUMENT, format!("{what} holds a NUL")))
 }
 
@@ -824,7 +831,7 @@ unsafe fn get_params(env: napi_env, v: napi_value) -> Js<Vec<OwnedParam>> {
                     }
                     OwnedParam::Int(n)
                 }
-                NAPI_STRING => OwnedParam::Text(get_cstring(env, el, "parameter")?.into_bytes()),
+                NAPI_STRING => OwnedParam::Text(get_string(env, el, "parameter")?.into_bytes()),
                 NAPI_OBJECT => match get_vector(env, el) {
                     Ok(vector) => OwnedParam::Vector(vector),
                     Err(_) => return Err(bad()),
@@ -1049,7 +1056,7 @@ unsafe extern "C" fn js_batch_set(env: napi_env, info: napi_callback_info) -> na
                     check(flats_batch_vector(batch, v.as_ptr(), v.len()))?;
                 }
                 NAPI_STRING => {
-                    let s = get_cstring(env, value, "value")?;
+                    let s = get_string(env, value, "value")?;
                     let bytes = s.as_bytes();
                     check(flats_batch_text(
                         batch,
