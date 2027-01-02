@@ -12,6 +12,7 @@ failure names its seed, and the seed replays it exactly.
 | `tests/crash_kill.rs` | SIGKILLs a child process running a workload at random moments | Torn files, non-atomic steps, recovery bugs |
 | `tests/failpoints.rs` | Fails, then crashes or carries on, at every step of every durability path | Crash-safety and error-handling bugs at exact points |
 | `tests/concurrent_differential.rs` | Writer and reader threads, with the checkpointer and compactor busy | Torn or mixed-version reads, lost writes under races |
+| `power_loss/run.py` | Cuts the power of a virtual machine at many points of a recorded run, then opens what the disk was left with | Recovery bugs only a real kernel and file system show |
 | `tests/sync_order.rs` | Runs a workload under `strace` and checks the fsync/rename order against what a power cut needs | Missing or misplaced syncs |
 | `sdk/conformance/cases.txt` | One file of operations and exact answers, replayed by a runner in each SDK (C, Python, Node, Java) | SDKs that disagree with each other or with the C API |
 | `fuzz/sdk_diff.sh` | Random workloads, recorded from the C API and held to the engine and the model, replayed through every SDK (`sdk-fuzz.yml`) | Values an SDK garbles, drops or misreports |
@@ -126,11 +127,11 @@ corpus so it keeps growing across nights.
 `-C instrument-coverage` and the `llvm-tools` component, with no cargo plugin.
 `COVERAGE_MIN=<pct>` makes it fail below a floor.
 
-Baseline (2026-11-19): **94.8% of lines, 93.0% of regions, 82.9% of
-branches** of `src/`. The nightly job fails below 93% lines and publishes the
-HTML report. The weakest spots when measured were the scalar kernel's
-dispatch path on AVX2 machines (the aarch64 CI job covers NEON natively),
-`vm/exec.rs` regions (80%) and `query.rs` branches (63%).
+Baseline (2027-01-01): **95.5% of lines, 94.0% of regions, 83.3% of
+branches** of `src/`. Without the unit tests that live in the same files: 92.3%
+of lines and 87.1% of branches. The nightly job fails below 93% lines and publishes the
+HTML report. Most of what is missed is
+error handling.
 
 ## Power loss, from the syscall trace
 
@@ -154,11 +155,23 @@ Its first runs found three real power-loss gaps, all fixed:
 Planted bugs were caught: a missing WAL `fdatasync` (rule 1) and an
 un-synced snapshot rename (rule 2).
 
-It checks ORDER, not recovery: whether replay works on what a power cut
-leaves is the job of deterministic simulation
-(`docs/deterministic-simulation.md`). The vector index's writes go through
+It checks order, not recovery, which is the next section's job. The vector
+index's writes go through
 `mmap`, which strace doesn't see; its durability rests on the `msync`
 before each header update (`index.rs`).
+
+## Power loss, in a virtual machine
+
+`power_loss/run.py` boots a VM in QEMU whose disk records every write and
+flush, and runs a seeded workload in it. It then rebuilds the disk as a power
+cut could have left it at many points (unflushed writes kept, dropped,
+reordered or torn), mounts each one and opens the database. Every acknowledged
+write must be there, and the workload must be able to carry on.
+
+Linux came out clean. On Windows it found five problems, fixed since. What can
+still happen there is a refusal to open, when NTFS itself has lost files the
+database can't do without. `power_loss/FINDINGS.md` has the details. It needs QEMU and is run by hand, not
+in CI. macOS has not been tested this way.
 
 ## Performance regressions
 
@@ -189,8 +202,6 @@ nightly job uses it to cover new ground each night.
 
 ## Not covered yet
 
-- **Recovery after a power cut.** `sync_order` checks the sync order but
-  never replays a power-cut state. Deterministic simulation would.
 - **Deterministic concurrency**: `concurrent_differential` runs real threads,
   so a race it finds may not replay from its seed. A seeded scheduler
   driving all I/O and threads, as Turso does, would make every race replay

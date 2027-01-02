@@ -9,9 +9,9 @@ This file is the source of truth for design decisions, scope, and conventions. R
 ## 1. Project Goals
 
 - **Tiny footprint** — zero third-party runtime dependencies for v1. `std` only. Only can be allowed after discussion with code owner (Luis). Platform syscalls via hand-rolled `extern "C"` blocks where needed (mmap, CreateFileMapping).
-- **Cross-platform** — Linux, macOS, Windows. Both `x86_64` and `aarch64`. V1 is linux only. 
+- **Cross-platform** — Linux, macOS, Windows. Both `x86_64` and `aarch64`. V1 supports Linux; macOS and Windows build and pass CI, but are experimental.
 - **Durable** — WAL-first writes. `fsync` on every batch drain.
-- **Fast reads** — `mmap`'d flat vector index + hand-tuned SIMD dot product.
+- **Fast reads** — `mmap`'d flat vector index + hand-tuned SIMD kernels. Every live row is checked; 1-bit and 4-bit codes rule most out before their vectors are read.
 - **Embeddable** — single-process Rust library. Not a server. Not a daemon.
 
 ## 2. Non-Goals (v1)
@@ -35,7 +35,7 @@ This file is the source of truth for design decisions, scope, and conventions. R
 
 Naive scalar fallback is always available and tested.
 
-NOTE: V1 IS LINUX ONLY
+NOTE: V1 SUPPORTS LINUX ONLY. macOS and Windows are experimental.
  
 ---
 
@@ -51,8 +51,11 @@ NOTE: V1 IS LINUX ONLY
 
    ── READ (search) ──────────────────────────
      • Metadata index (roaring bitmap) filtered
-     • Vector index searched; blocks pruned
-         → dot-product kernel
+     • Vector index searched: every live row's 1-bit code (large collections),
+       then 4-bit codes for the rows left
+         → dot-product kernel for the few that could still be in the top k
+       Concurrent searches of one collection share a scan. Strict search skips
+       the 1-bit step, whose bound may fail 1 search in 10^12.
      • Results returned.  (WAL never touched)
 
    ── WRITE (insert/delete) ──────────────────
@@ -145,6 +148,9 @@ DELETE FROM <collection> WHERE <predicate>;
 
 -- UPDATE (WHERE is mandatory; the PRIMARY KEY itself cannot be assigned)
 UPDATE <collection> SET <col> = <expr>, <col> = <expr>, ... WHERE <predicate>;
+
+-- UPSERT: written like INSERT; a row whose key is live replaces that row.
+UPSERT INTO docs (id, vector, author, title, published_at) VALUES ('d1', [0.1, ...], 'alice', 'v3', 1700000003);
 
 -- DROP: the collection, its rows and its files. The name is free at once; the
 -- id is never reused. (Rust API: Db::drop_collection. Backup: Db::backup(dir),
