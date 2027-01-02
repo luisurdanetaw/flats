@@ -112,6 +112,8 @@ follow [docs/versioning.md](docs/versioning.md).
   - a CREATE that couldn't make its files (a full disk) halted the database
     (the files are now made before it is logged);
   - two concurrent bulk inserts could insert the same primary key.
+- **Inserts slowed down as a collection grew:** checking that a key is free
+  listed every live row, on every insert. It now looks only at that key's rows.
 - **Needless compaction:** a large insert into a nearly full collection could
   start a rebuild with nothing to reclaim, because rows still being inserted
   were counted as dead.
