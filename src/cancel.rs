@@ -37,7 +37,8 @@ impl Watch {
         }
     }
 
-    fn check(&self) -> Result<()> {
+    /// Stop if the statement was interrupted or ran past its deadline.
+    pub(crate) fn check(&self) -> Result<()> {
         if self.generation.load(Ordering::Acquire) != self.started_in {
             return Err(Error::Interrupted {
                 reason: "interrupted by Db::interrupt".to_string(),

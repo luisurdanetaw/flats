@@ -38,7 +38,7 @@
 //! hold `&MmapMut` — itself an aliasing violation. Caching the base sidesteps
 //! that entirely; the raw pointer is the explicit interior-mutability handle.
 //!
-//! # On-disk layout (version 4)
+//! # On-disk layout (version 5)
 //! ```text
 //! page 0:  header slot A   (64 bytes used)
 //! page 1:  header slot B   (64 bytes used)
@@ -52,15 +52,23 @@
 //!                            first tier's residual)
 //! next page boundary:
 //!          refinement parameters (16 bytes * capacity: scale, residual, norm)
+//! next page boundary:
+//!          centers          (6 slots of f32 * dim, then crc32 u32)
 //! ```
+//! Version 5 ADDED the centers: averages of the rows, which codes may be
+//! relative to (`index::quant`, "Centers"). The slots are filled as the index
+//! grows past [`CENTER_AT`] rows and never rewritten once a checkpoint covers
+//! them; the header says up to which slot, and each slot carries its own CRC.
+//! A slot that does not check out costs speed, never an answer: rows coded
+//! against it are re-scored exactly.
+//!
 //! Version 4 ADDED the codes and the row parameters — a 4-bit copy of every
 //! vector with the per-row error terms that make a search over it exact —
 //! and a second 4-bit tier that refines the first
 //! (`index::quant`, `index::search`). They are derived data — written by the
-//! same `write_at` that writes the vector, deterministically, so WAL replay and
-//! compaction rebuild them like everything else — but they move nothing in the
-//! vector region, and a v3 file has no room for them, so `open` refuses v3
-//! (`UnsupportedVersion`) rather than search it without them.
+//! same `write_at` that writes the vector, so WAL replay and compaction
+//! rebuild them like everything else — and they move nothing in the vector
+//! region, so `open` upgrades a v3 or v4 file in place (see [`upgrade`]).
 //!
 //! Version 3 DROPPED the tombstone bitset that versions 1-2 kept on pages 2+.
 //! This index no longer decides what is visible — the metadata index's `live`
@@ -69,7 +77,7 @@
 //! v2 file is not merely stale but misaligned; `open` refuses it rather than
 //! misreading it.
 //! Each header slot (little-endian): magic u32, version u32, dim u32, flags u32,
-//! count u32, _pad u32, last_lsn u64, capacity u64, seq u64, crc32 u32 (over the
+//! count u32, centers u32, last_lsn u64, capacity u64, seq u64, crc32 u32 (over the
 //! first 48 bytes). Two slots on separate pages are alternated each checkpoint
 //! (newest valid `seq` wins on open) so a torn header flush can't lose the
 //! watermark. See the checkpoint ordering on [`Writer`].
@@ -78,22 +86,35 @@ use std::cmp::Ordering;
 use std::fs::OpenOptions;
 use std::num::NonZeroUsize;
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::{Arc, OnceLock};
 
 use memmap2::MmapMut;
 use roaring::RoaringBitmap;
 
-use super::quant::{self, PARAM_BYTES, REFINE_BYTES, RefineParams, RowParams};
+use super::one_bit;
+use super::quant::{self, Center, MAX_CENTERS, PARAM_BYTES, REFINE_BYTES, RefineParams, RowParams};
 use super::search::{self, Filter, SearchOptions, SearchStats};
+use super::sketch::CHUNK_ROWS;
 use crate::error::{Error, Result};
 use crate::osfs::MapSync;
 
 const MAGIC: u32 = u32::from_le_bytes(*b"FLAT");
-const VERSION: u32 = 4;
-/// The previous format: vectors only. `open` upgrades it in place (see
-/// [`upgrade_v3`]).
-const LEGACY_VERSION: u32 = 3;
+const VERSION: u32 = 5;
+/// The format before centers.
+const V4: u32 = 4;
+/// The oldest format `open` reads: vectors only. It and v4 are upgraded in
+/// place (see [`upgrade`]).
+const OLDEST_VERSION: u32 = 3;
+/// Row counts at which the index picks a center for the rows that follow: one
+/// per center slot. Early, because rows written before the first are coded
+/// without one; and again each time the index grows 16-fold, in case the data
+/// has moved since.
+const CENTER_AT: [usize; MAX_CENTERS] = [1 << 8, 1 << 12, 1 << 16, 1 << 20, 1 << 24, 1 << 28];
+/// Rows averaged for a center, spread over the index.
+const CENTER_SAMPLE: usize = 1024;
+/// Rows `upgrade` reads and quantizes at a time.
+const UPGRADE_CHUNK: usize = 4096;
 /// Rows below which `write_many` quantizes on one thread.
 const QUANTIZE_PER_THREAD: usize = 512;
 const F32_BYTES: usize = std::mem::size_of::<f32>(); // 4
@@ -112,6 +133,7 @@ const F_VERSION: usize = 4;
 const F_DIM: usize = 8;
 const F_FLAGS: usize = 12;
 const F_COUNT: usize = 16;
+const F_CENTERS: usize = 20; // 0 before version 5
 const F_LAST_LSN: usize = 24;
 const F_CAPACITY: usize = 32;
 const F_SEQ: usize = 40;
@@ -151,10 +173,13 @@ impl Ord for SearchResult {
 /// Decoded contents of one header slot.
 #[derive(Debug, Clone, Copy)]
 struct Slot {
-    /// [`VERSION`], or [`LEGACY_VERSION`] in a file not yet upgraded.
+    /// [`VERSION`], or an older one in a file not yet upgraded.
     version: u32,
     dim: u32,
     count: u32,
+    /// Center slots in use, `0..=MAX_CENTERS`. Slots at or past it hold
+    /// nothing a checkpointed row refers to.
+    centers: u32,
     last_lsn: u64,
     capacity: u64,
     seq: u64,
@@ -186,6 +211,16 @@ pub(super) struct FlatIndexInner {
     refine_offset: usize,
     /// Start of the refinement parameters, [`REFINE_BYTES`] per row.
     refine_params_offset: usize,
+    /// Start of the center slots, [`center_stride`] bytes each.
+    centers_offset: usize,
+    /// The centers in use, copied out of the mapping. Each is set once, by the
+    /// Writer, before any row coded against it is written. An unset slot is
+    /// unused, or was damaged on disk.
+    centers: [OnceLock<Center>; MAX_CENTERS],
+    /// 1-bit codes, in memory only; see `index::one_bit`.
+    sketch: one_bit::Slot,
+    /// Where searches that use them meet to share a scan.
+    desk: one_bit::ScanDesk,
     /// High-water mark: `max(written ordinal) + 1`. THE publication point.
     count: AtomicU32,
 }
@@ -212,6 +247,23 @@ unsafe impl Sync for FlatIndexInner {}
 impl FlatIndexInner {
     pub(super) fn count(&self) -> usize {
         self.count.load(AtomicOrdering::Acquire) as usize
+    }
+
+    pub(super) fn dim(&self) -> usize {
+        self.dim.get()
+    }
+
+    pub(super) fn sketch(&self) -> &one_bit::Slot {
+        &self.sketch
+    }
+
+    pub(super) fn desk(&self) -> &one_bit::ScanDesk {
+        &self.desk
+    }
+
+    /// The center slots, in order.
+    pub(super) fn centers(&self) -> impl Iterator<Item = Option<&Center>> {
+        self.centers.iter().map(OnceLock::get)
     }
 
     /// Row `id`'s vector, for `id < count` (the caller's Acquire-loaded
@@ -305,7 +357,13 @@ struct Layout {
     params: usize,
     refine: usize,
     refine_params: usize,
+    centers: usize,
     total: usize,
+}
+
+/// Bytes of one center slot: the vector, then its CRC.
+fn center_stride(dim: usize) -> usize {
+    dim * F32_BYTES + 4
 }
 
 fn layout(dim: usize, capacity: usize) -> Result<Layout> {
@@ -332,8 +390,15 @@ fn layout(dim: usize, capacity: usize) -> Result<Layout> {
         .and_then(|b| refine.checked_add(b))
         .and_then(page_up)
         .ok_or_else(overflow)?;
-    let total = region(REFINE_BYTES)
+    let centers = region(REFINE_BYTES)
         .and_then(|b| refine_params.checked_add(b))
+        .and_then(page_up)
+        .ok_or_else(overflow)?;
+    let total = dim
+        .checked_mul(F32_BYTES)
+        .and_then(|b| b.checked_add(4))
+        .and_then(|b| b.checked_mul(MAX_CENTERS))
+        .and_then(|b| centers.checked_add(b))
         .ok_or_else(overflow)?;
     Ok(Layout {
         vectors,
@@ -342,6 +407,7 @@ fn layout(dim: usize, capacity: usize) -> Result<Layout> {
         params,
         refine,
         refine_params,
+        centers,
         total,
     })
 }
@@ -388,6 +454,7 @@ impl FlatIndex {
             version: VERSION,
             dim: dim.get() as u32,
             count: 0,
+            centers: 0,
             last_lsn: 0,
             capacity: capacity as u64,
             seq: 0,
@@ -402,7 +469,7 @@ impl FlatIndex {
             crate::osfs::sync_dir(dir)?;
         }
 
-        build(mmap, MapSync::new(&file)?, dim, capacity, 0, 0, 0, 0, 0)
+        build(mmap, MapSync::new(&file)?, dim, 0, slot)
     }
 
     /// Opens an existing index file, selecting the freshest valid header slot.
@@ -436,7 +503,7 @@ impl FlatIndex {
                     return Err(Error::BadMagic { got: magic });
                 }
                 let version = read_u32(&mmap, SLOT0_OFFSET + F_VERSION);
-                if version != VERSION && version != LEGACY_VERSION {
+                if !(OLDEST_VERSION..=VERSION).contains(&version) {
                     return Err(Error::UnsupportedVersion { got: version });
                 }
                 return Err(Error::CorruptHeader);
@@ -445,8 +512,8 @@ impl FlatIndex {
 
         let dim = NonZeroUsize::new(slot.dim as usize).ok_or(Error::InvalidDimension)?;
         let capacity = slot.capacity as usize;
-        if slot.version == LEGACY_VERSION {
-            let legacy_len = dim
+        if slot.version != VERSION {
+            let vectors_end = dim
                 .get()
                 .checked_mul(capacity)
                 .and_then(|n| n.checked_mul(F32_BYTES))
@@ -455,48 +522,42 @@ impl FlatIndex {
                     dim: dim.get(),
                     capacity,
                 })?;
-            if mmap.len() < legacy_len {
+            if mmap.len() < vectors_end {
                 return Err(Error::CorruptHeader);
             }
             drop(mmap); // remapped at the new length
-            (mmap, active_slot, slot) = upgrade_v3(&file, dim.get(), capacity, active_slot, slot)?;
+            (mmap, active_slot, slot) = upgrade(&file, dim.get(), capacity, active_slot, slot)?;
         }
-        if mmap.len() < layout(dim.get(), capacity)?.total {
+        if mmap.len() < layout(dim.get(), capacity)?.total || slot.centers as usize > MAX_CENTERS {
             return Err(Error::CorruptHeader);
         }
 
-        build(
-            mmap,
-            MapSync::new(&file)?,
-            dim,
-            capacity,
-            slot.count,
-            slot.last_lsn, // resume the live applied-lsn from the durable one
-            slot.last_lsn,
-            active_slot,
-            slot.seq,
-        )
+        build(mmap, MapSync::new(&file)?, dim, active_slot, slot)
     }
 }
 
-/// Upgrade a v3 file (vectors only) to v4, in place, at open.
+/// Upgrade a v3 file (vectors only) or a v4 one (codes without centers) to
+/// the current version, in place, at open.
 ///
-/// v4 keeps the vector region where v3 had it and appends the codes and the
-/// row parameters after it, so the upgrade only adds:
-///   1. extend the file to the v4 length (sparse; never shrinks it);
-///   2. quantize every row below the checkpointed `count` into the new regions
-///      (both tiers)
+/// Every version keeps the vector region in the same place, and v5 only adds
+/// a region after v4's, so nothing moves:
+///   1. extend the file to the new length (sparse; never shrinks it);
+///   2. v4 only: mark every row unbounded, and flush. A v4 build opening the
+///      file after a crash in step 3 would otherwise trust new codes next to
+///      old parameters; this way it re-scores every row exactly;
+///   3. pick a center and quantize every row below the checkpointed `count`
 ///      — rows past it, and any rewritten after the checkpoint, are written
 ///      again by WAL replay, which computes their codes then;
-///   3. flush the data and the new length;
-///   4. write a v4 header into the SPARE slot, then flush it.
+///   4. flush the data and the new length;
+///   5. write a current header into the SPARE slot, then flush it.
 ///
-/// Until step 4 is durable the active header is still the v3 one, so a crash
-/// anywhere before it leaves a v3 file — longer than it was, which v3 rules
-/// allow — and the next open runs the upgrade again from the start. After it,
-/// the newest slot is v4 and the old v3 slot is ignored (and overwritten by
-/// the next checkpoint). Returns the new mapping, active slot and header.
-fn upgrade_v3(
+/// Until step 5 is durable the active header is still the old one, so a crash
+/// anywhere before it leaves an old file — longer than it was, which the old
+/// rules allow — and the next open runs the upgrade again from the start.
+/// After it, the newest slot is current and the old one is ignored (and
+/// overwritten by the next checkpoint). Returns the new mapping, active slot
+/// and header.
+fn upgrade(
     file: &std::fs::File,
     dim: usize,
     capacity: usize,
@@ -514,24 +575,53 @@ fn upgrade_v3(
     // `MmapMut` slice API below, single-threaded.
     let mut mmap = unsafe { MmapMut::map_mut(file)? };
     let count = (slot.count as usize).min(capacity);
-    let mut vector = vec![0f32; dim];
-    let mut codes = vec![0u8; geometry.code_stride];
-    let mut refine = vec![0u8; geometry.code_stride];
-    for id in 0..count {
-        let at = geometry.vectors + id * dim * F32_BYTES;
-        let (floats, _) = mmap[at..at + dim * F32_BYTES].as_chunks::<F32_BYTES>();
-        for (v, b) in vector.iter_mut().zip(floats) {
-            *v = f32::from_le_bytes(*b);
+
+    if slot.version == V4 && count > 0 {
+        let end = geometry.params + count * PARAM_BYTES;
+        for params in mmap[geometry.params..end].as_chunks_mut::<PARAM_BYTES>().0 {
+            *params = RowParams::UNBOUNDED.to_le_bytes();
         }
-        let (params, refined) = quant::quantize_row(&vector, &mut codes, &mut refine);
-        let c = geometry.codes + id * geometry.code_stride;
-        mmap[c..c + geometry.code_stride].copy_from_slice(&codes);
-        let p = geometry.params + id * PARAM_BYTES;
-        mmap[p..p + PARAM_BYTES].copy_from_slice(&params.to_le_bytes());
-        let r = geometry.refine + id * geometry.code_stride;
-        mmap[r..r + geometry.code_stride].copy_from_slice(&refine);
-        let rp = geometry.refine_params + id * REFINE_BYTES;
-        mmap[rp..rp + REFINE_BYTES].copy_from_slice(&refined.to_le_bytes());
+        mmap.flush_range(geometry.params, count * PARAM_BYTES)?;
+        MapSync::new(file)?.finish()?;
+    }
+
+    let read_rows = |mmap: &MmapMut, ids: &mut dyn Iterator<Item = usize>| -> Vec<f32> {
+        let mut out = Vec::new();
+        for id in ids {
+            let at = geometry.vectors + id * dim * F32_BYTES;
+            let (floats, _) = mmap[at..at + dim * F32_BYTES].as_chunks::<F32_BYTES>();
+            out.extend(floats.iter().map(|b| f32::from_le_bytes(*b)));
+        }
+        out
+    };
+    let centers = centers_due(count);
+    let center = if centers == 0 {
+        None
+    } else {
+        let sample = read_rows(&mmap, &mut center_sample(count));
+        Center::mean(dim, sample.chunks_exact(dim))
+    };
+    if let Some(c) = &center {
+        let at = geometry.centers + (centers - 1) * center_stride(dim);
+        mmap[at..at + center_stride(dim)].copy_from_slice(&center_bytes(c.vector()));
+    }
+    let center = center.as_ref().map(|c| (centers - 1, c));
+    for start in (0..count).step_by(UPGRADE_CHUNK) {
+        let vectors = read_rows(&mmap, &mut (start..(start + UPGRADE_CHUNK).min(count)));
+        let rows: Vec<&[f32]> = vectors.chunks_exact(dim).collect();
+        for q in quantize_rows(&rows, geometry.code_stride, center)? {
+            let first = start + q.first;
+            let c = geometry.codes + first * geometry.code_stride;
+            mmap[c..c + q.codes.len()].copy_from_slice(&q.codes);
+            let r = geometry.refine + first * geometry.code_stride;
+            mmap[r..r + q.refine.len()].copy_from_slice(&q.refine);
+            for (i, (params, refined)) in q.params.iter().enumerate() {
+                let p = geometry.params + (first + i) * PARAM_BYTES;
+                mmap[p..p + PARAM_BYTES].copy_from_slice(&params.to_le_bytes());
+                let rp = geometry.refine_params + (first + i) * REFINE_BYTES;
+                mmap[rp..rp + REFINE_BYTES].copy_from_slice(&refined.to_le_bytes());
+            }
+        }
     }
     mmap.flush()?;
     file.sync_all()?;
@@ -539,6 +629,7 @@ fn upgrade_v3(
     let target = 1 - active_slot;
     let upgraded = Slot {
         version: VERSION,
+        centers: centers as u32,
         seq: slot.seq + 1,
         ..slot
     };
@@ -549,20 +640,85 @@ fn upgrade_v3(
     Ok((mmap, target, upgraded))
 }
 
+/// How many center slots an index of `count` rows has reached.
+fn centers_due(count: usize) -> usize {
+    CENTER_AT.partition_point(|&at| at <= count)
+}
+
+/// The rows to average for a center: up to [`CENTER_SAMPLE`], evenly spread.
+fn center_sample(count: usize) -> impl Iterator<Item = usize> {
+    let n = count.min(CENTER_SAMPLE);
+    (0..n).map(move |i| (i as u64 * count as u64 / n as u64) as usize)
+}
+
+/// A center slot's contents: the vector, then its CRC.
+fn center_bytes(vector: &[f32]) -> Vec<u8> {
+    let mut out: Vec<u8> = vector.iter().flat_map(|v| v.to_le_bytes()).collect();
+    out.extend(crc32(&out).to_le_bytes());
+    out
+}
+
+/// Read a center slot back; `None` if it is damaged.
+fn read_center(bytes: &[u8]) -> Option<Center> {
+    let (body, crc) = bytes.split_at(bytes.len() - 4);
+    if crc32(body).to_le_bytes() != crc {
+        return None;
+    }
+    Center::new(body.as_chunks::<F32_BYTES>().0.iter().map(|b| f32::from_le_bytes(*b)).collect())
+}
+
+/// The codes of a run of rows.
+struct QuantizedRows {
+    /// Position of the run's first row in the batch.
+    first: usize,
+    codes: Vec<u8>,
+    refine: Vec<u8>,
+    params: Vec<(RowParams, RefineParams)>,
+}
+
+/// Quantize `rows`, on several threads when there are enough of them.
+fn quantize_rows(
+    rows: &[&[f32]],
+    stride: usize,
+    center: Option<(usize, &Center)>,
+) -> Result<Vec<QuantizedRows>> {
+    let threads = search::host_threads().min(rows.len().div_ceil(QUANTIZE_PER_THREAD));
+    search::fan_out(threads, rows.len(), |a, b| {
+        let mut codes = vec![0u8; (b - a) * stride];
+        let mut refine = vec![0u8; (b - a) * stride];
+        let params = rows[a..b]
+            .iter()
+            .zip(codes.chunks_exact_mut(stride))
+            .zip(refine.chunks_exact_mut(stride))
+            .map(|((v, c), r)| quant::quantize_row(v, center, c, r))
+            .collect();
+        Ok(QuantizedRows {
+            first: a,
+            codes,
+            refine,
+            params,
+        })
+    })
+}
+
 /// Wire up a `(Writer, Reader)` over a fresh `Arc<FlatIndexInner>`.
-#[allow(clippy::too_many_arguments)]
+/// `slot` is the active header, at `active_slot`.
 fn build(
     mut mmap: MmapMut,
     map_sync: MapSync,
     dim: NonZeroUsize,
-    capacity: usize,
-    count: u32,
-    last_applied: u64,
-    checkpoint_lsn: u64,
     active_slot: usize,
-    seq: u64,
+    slot: Slot,
 ) -> Result<(Writer, Reader)> {
+    let capacity = slot.capacity as usize;
     let geometry = layout(dim.get(), capacity)?;
+    let in_use = slot.centers as usize;
+    let stride = center_stride(dim.get());
+    let centers: [OnceLock<Center>; MAX_CENTERS] = std::array::from_fn(|i| {
+        let at = geometry.centers + i * stride;
+        let center = (i < in_use).then(|| read_center(&mmap[at..at + stride])).flatten();
+        center.map_or_else(OnceLock::new, OnceLock::from)
+    });
     // Capture the write-provenance base BEFORE moving the mmap (and before any
     // sharing). The pointer targets the OS mapping, whose address is stable
     // regardless of where the `MmapMut` struct lives.
@@ -581,15 +737,22 @@ fn build(
         params_offset: geometry.params,
         refine_offset: geometry.refine,
         refine_params_offset: geometry.refine_params,
-        count: AtomicU32::new(count),
+        centers_offset: geometry.centers,
+        centers,
+        sketch: one_bit::Slot::default(),
+        desk: one_bit::ScanDesk::default(),
+        count: AtomicU32::new(slot.count),
     });
     let writer = Writer {
         inner: Arc::clone(&inner),
-        last_applied,
-        checkpoint_lsn,
+        // Resume the live applied-lsn from the durable one.
+        last_applied: slot.last_lsn,
+        checkpoint_lsn: slot.last_lsn,
         active_slot,
-        seq,
+        seq: slot.seq,
         staged: None,
+        centers: in_use,
+        centers_synced: AtomicUsize::new(in_use),
         scratch: vec![0u8; geometry.code_stride],
         scratch_refine: vec![0u8; geometry.code_stride],
     };
@@ -616,6 +779,10 @@ pub struct Writer {
     seq: u64,
     /// Staged-but-not-active checkpoint: `(slot, seq, count, last_lsn)`.
     staged: Option<(usize, u64, u32, u64)>,
+    /// Center slots in use; the newest is what new rows are coded against.
+    centers: usize,
+    /// How many of them the last `sync_data` flushed: what a header may claim.
+    centers_synced: AtomicUsize,
     /// One row of codes (and of refinement codes), built here before being
     /// copied into the mapping.
     scratch: Vec<u8>,
@@ -629,10 +796,10 @@ impl Writer {
     /// `(ordinal, vector)` is a no-op in effect, which makes WAL replay safe.
     pub fn write_at(&mut self, ordinal: u64, vector: &[f32]) -> Result<()> {
         self.check_row(ordinal, vector)?;
-        // The row's codes and parameters, derived from the vector alone (so a
-        // replayed write produces the same bytes again).
+        self.add_center_if_due();
+        let center = newest_center(&self.inner, self.centers);
         let (params, refined) =
-            quant::quantize_row(vector, &mut self.scratch, &mut self.scratch_refine);
+            quant::quantize_row(vector, center, &mut self.scratch, &mut self.scratch_refine);
         let codes = std::mem::take(&mut self.scratch);
         let refine = std::mem::take(&mut self.scratch_refine);
         self.place(ordinal as usize, vector, &codes, &refine, params, refined);
@@ -644,41 +811,83 @@ impl Writer {
     /// on several threads — the cost a bulk insert would otherwise pay one
     /// row at a time on the commit thread. Every row is checked before any is
     /// written, so a refused batch writes nothing. The bytes written are the
-    /// same as row-by-row `write_at`s in this order (the codes are a pure
-    /// function of each vector).
+    /// same as row-by-row `write_at`s in this order.
     pub fn write_many(&mut self, rows: &[(u64, &[f32])]) -> Result<()> {
         for &(ordinal, vector) in rows {
             self.check_row(ordinal, vector)?;
         }
+        let mut rows = rows;
+        while !rows.is_empty() {
+            self.add_center_if_due();
+            // Stop where row-by-row writes would have picked the next center.
+            let end = match CENTER_AT.get(self.centers) {
+                Some(&at) => rows
+                    .iter()
+                    .position(|&(ordinal, _)| ordinal as usize + 1 >= at)
+                    .map_or(rows.len(), |i| i + 1),
+                None => rows.len(),
+            };
+            let (now, rest) = rows.split_at(end);
+            self.write_run(now)?;
+            rows = rest;
+        }
+        Ok(())
+    }
+
+    /// [`write_many`](Self::write_many) for checked rows that share a center.
+    fn write_run(&mut self, rows: &[(u64, &[f32])]) -> Result<()> {
         let stride = self.inner.code_stride;
-        let threads = search::host_threads().min(rows.len().div_ceil(QUANTIZE_PER_THREAD));
-        let chunks = search::fan_out(threads, rows.len(), |a, b| {
-            let n = b - a;
-            let mut codes = vec![0u8; n * stride];
-            let mut refine = vec![0u8; n * stride];
-            let params = rows[a..b]
-                .iter()
-                .zip(codes.chunks_exact_mut(stride))
-                .zip(refine.chunks_exact_mut(stride))
-                .map(|((&(_, v), c), r)| quant::quantize_row(v, c, r))
-                .collect::<Vec<_>>();
-            Ok((a, codes, refine, params))
-        })?;
-        for (a, codes, refine, params) in chunks {
-            for (i, (params, refined)) in params.into_iter().enumerate() {
-                let (ordinal, vector) = rows[a + i];
+        let vectors: Vec<&[f32]> = rows.iter().map(|&(_, v)| v).collect();
+        let center = newest_center(&self.inner, self.centers);
+        for q in quantize_rows(&vectors, stride, center)? {
+            for (i, &(params, refined)) in q.params.iter().enumerate() {
+                let (ordinal, vector) = rows[q.first + i];
                 let at = i * stride..(i + 1) * stride;
                 self.place(
                     ordinal as usize,
                     vector,
-                    &codes[at.clone()],
-                    &refine[at],
+                    &q.codes[at.clone()],
+                    &q.refine[at],
                     params,
                     refined,
                 );
             }
         }
         Ok(())
+    }
+
+    /// Pick a center for the rows that follow, if the index has just reached
+    /// one of the sizes in [`CENTER_AT`]: the average of a sample of its rows.
+    fn add_center_if_due(&mut self) {
+        let count = self.inner.count();
+        let due = centers_due(count);
+        if due <= self.centers {
+            return;
+        }
+        self.centers = due;
+        let dim = self.inner.dim.get();
+        // Reading rows nothing vouches for is fine HERE: this is the thread
+        // that writes them, so none is mid-write, and a slot never written
+        // only makes the average, hence the codes, a little worse.
+        let sample = center_sample(count).map(|id| self.inner.row(id, count));
+        let Some(center) = Center::mean(dim, sample) else {
+            return; // the slot stays empty; rows go without a center
+        };
+        let bytes = center_bytes(center.vector());
+        let slot = due - 1;
+        debug_assert!(slot < MAX_CENTERS && bytes.len() == center_stride(dim));
+        // SAFETY: the centers region holds MAX_CENTERS slots of `center_stride`
+        // bytes from `centers_offset` (sized by `layout`, checked against the
+        // mapping at open) and `slot < MAX_CENTERS`, so the copy is in bounds;
+        // the source is a local buffer, so it cannot overlap. We are the
+        // unique Writer, and Readers never touch this region: they use the
+        // copies in `centers`, which for this slot is set below.
+        unsafe {
+            let at = self.inner.base.add(self.inner.centers_offset + slot * bytes.len());
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), at, bytes.len());
+        }
+        // `due` only grows, so this slot was never set; nothing to replace.
+        let _ = self.inner.centers[slot].set(center);
     }
 
     /// Refuse a row `write_at` could not place.
@@ -790,11 +999,14 @@ impl Writer {
         )
     }
 
-    /// Step (a): flush every data page — vectors, codes and row parameters.
+    /// Step (a): flush every data page — vectors, codes, row parameters and
+    /// centers.
     pub fn sync_data(&self) -> Result<()> {
+        let centers = self.centers; // as of before the flush
         let len = self.inner.len - VECTORS_OFFSET;
         self.inner._mmap.flush_range(VECTORS_OFFSET, len)?;
         self.inner.map_sync.finish()?;
+        self.centers_synced.store(centers, AtomicOrdering::Relaxed);
         Ok(())
     }
 
@@ -806,6 +1018,7 @@ impl Writer {
             version: VERSION,
             dim: self.inner.dim.get() as u32,
             count,
+            centers: self.centers_synced.load(AtomicOrdering::Relaxed) as u32,
             last_lsn,
             capacity: self.inner.capacity as u64,
             seq,
@@ -848,6 +1061,13 @@ impl Writer {
         self.sync_header()?;
         Ok(last_lsn)
     }
+}
+
+/// The center new rows are coded against: the newest slot in use, if filled.
+/// Not a method, so the borrow is of the index and not of the whole Writer.
+fn newest_center(inner: &FlatIndexInner, in_use: usize) -> Option<(usize, &Center)> {
+    let slot = in_use.checked_sub(1)?;
+    Some((slot, inner.centers[slot].get()?))
 }
 
 // ---------------------------------------------------------------------------
@@ -969,6 +1189,34 @@ impl Reader {
         allowed: Option<&RoaringBitmap>,
         opts: &SearchOptions,
     ) -> Result<(Vec<SearchResult>, SearchStats)> {
+        self.check_query(query, k)?;
+        let rows = || one_bit::Rows {
+            live: live.map(|l| Arc::new(l.to_vec()) as Arc<dyn AsRef<[u64]> + Send + Sync>),
+            allowed: allowed.map(|a| Arc::new(a.clone())),
+        };
+        search::run(&self.inner, query, k, &Filter { live, allowed }, rows, opts)
+    }
+
+    /// [`search_with`](Self::search_with) for a caller that owns its filters,
+    /// which saves copying them for other threads.
+    pub(crate) fn search_owned(
+        &self,
+        query: &[f32],
+        k: usize,
+        live: Arc<dyn AsRef<[u64]> + Send + Sync>,
+        allowed: Option<Arc<RoaringBitmap>>,
+        opts: &SearchOptions,
+    ) -> Result<(Vec<SearchResult>, SearchStats)> {
+        self.check_query(query, k)?;
+        let rows = one_bit::Rows {
+            live: Some(live),
+            allowed,
+        };
+        let filter = rows.filter();
+        search::run(&self.inner, query, k, &filter, || rows.clone(), opts)
+    }
+
+    fn check_query(&self, query: &[f32], k: usize) -> Result<()> {
         let dim = self.inner.dim.get();
         if query.len() != dim {
             return Err(Error::DimensionMismatch {
@@ -979,7 +1227,39 @@ impl Reader {
         if k == 0 {
             return Err(Error::InvalidTopK { k });
         }
-        search::run(&self.inner, query, k, &Filter { live, allowed }, opts)
+        Ok(())
+    }
+
+    /// Rows that have no 1-bit codes yet, counting only whole chunks of them:
+    /// what [`extend_sketch`](Self::extend_sketch) would do now. Zero for an
+    /// index that cannot have any (too few or too many dimensions).
+    pub fn sketch_missing(&self) -> usize {
+        one_bit::missing(&self.inner) * CHUNK_ROWS
+    }
+
+    /// Build the 1-bit codes searches use on large indexes (in memory; see
+    /// `index::one_bit`) for every whole chunk of rows without them. `live` is
+    /// a liveness snapshot, as in [`search_filtered`](Self::search_filtered):
+    /// only its rows are read. Returns early once `stop` says so. Searches run
+    /// meanwhile, and use what is there.
+    pub fn extend_sketch(&self, live: &[u64], stop: &(dyn Fn() -> bool + Sync)) {
+        one_bit::extend(&self.inner, live, stop);
+    }
+
+    /// Drop the 1-bit codes. Searches already using them finish with them.
+    pub fn clear_sketch(&self) {
+        one_bit::clear(&self.inner);
+    }
+
+    #[cfg(test)]
+    pub(super) fn inner_for_tests(&self) -> &Arc<FlatIndexInner> {
+        &self.inner
+    }
+
+    /// Rows with 1-bit codes, and the bytes of memory the codes take.
+    pub fn sketch_size(&self) -> (usize, usize) {
+        let sketch = self.inner.sketch();
+        (sketch.get().map_or(0, |s| s.rows()), sketch.bytes())
     }
 }
 
@@ -992,7 +1272,7 @@ fn write_slot(bytes: &mut [u8], s: &Slot) {
     write_u32(bytes, F_DIM, s.dim);
     write_u32(bytes, F_FLAGS, 0);
     write_u32(bytes, F_COUNT, s.count);
-    write_u32(bytes, 20, 0); // pad
+    write_u32(bytes, F_CENTERS, s.centers);
     write_u64(bytes, F_LAST_LSN, s.last_lsn);
     write_u64(bytes, F_CAPACITY, s.capacity);
     write_u64(bytes, F_SEQ, s.seq);
@@ -1011,7 +1291,7 @@ fn read_slot(mmap: &[u8], slot: usize) -> Option<Slot> {
         return None;
     }
     let version = read_u32(mmap, base + F_VERSION);
-    if version != VERSION && version != LEGACY_VERSION {
+    if !(OLDEST_VERSION..=VERSION).contains(&version) {
         return None;
     }
     let stored_crc = read_u32(mmap, base + F_CRC);
@@ -1022,6 +1302,7 @@ fn read_slot(mmap: &[u8], slot: usize) -> Option<Slot> {
         version,
         dim: read_u32(mmap, base + F_DIM),
         count: read_u32(mmap, base + F_COUNT),
+        centers: read_u32(mmap, base + F_CENTERS),
         last_lsn: read_u64(mmap, base + F_LAST_LSN),
         capacity: read_u64(mmap, base + F_CAPACITY),
         seq: read_u64(mmap, base + F_SEQ),
@@ -1547,7 +1828,7 @@ mod quantized_tests {
     }
 
     /// Data sets meant to stress the bound: ties, duplicates, clusters,
-    /// extreme scales, and rows it cannot bound at all.
+    /// a large shared part (which centers remove), extreme scales, and rows it cannot bound at all.
     fn dataset(kind: usize, n: usize, d: usize, r: &mut Rng) -> Vec<Vec<f32>> {
         let centroids: Vec<Vec<f32>> = (0..4).map(|_| (0..d).map(|_| r.unit()).collect()).collect();
         (0..n)
@@ -1566,6 +1847,8 @@ mod quantized_tests {
                     let scale = [1e-30f32, 1e-6, 1.0, 1e6, 1e12][i % 5];
                     (0..d).map(|_| r.unit() * scale).collect()
                 }
+                // Nearly all of every row is the same large vector.
+                7 => centroids[0].iter().map(|c| c * 100.0 + r.unit()).collect(),
                 // Rows the codes cannot bound: NaN, inf, zero, huge.
                 _ => match i % 7 {
                     0 => vec![f32::NAN; d],
@@ -1598,8 +1881,9 @@ mod quantized_tests {
         let dir = tempfile::tempdir().unwrap();
         let mut case = 0;
         for &d in &[1usize, 3, 64, 129, 300] {
-            for kind in 0..7 {
-                let n = [0usize, 1, 7, 400][(kind + d) % 4].max(if kind == 2 { 400 } else { 0 });
+            for kind in 0..8 {
+                // Past 256 rows, some are coded against a center.
+                let n = [0usize, 1, 7, 400][(kind + d) % 4].max(if [2, 6, 7].contains(&kind) { 400 } else { 0 });
                 let path = dir.path().join(format!("c{case}.idx"));
                 case += 1;
                 let (mut w, reader) = FlatIndex::create(&path, NonZeroUsize::new(d).unwrap(), n.max(1)).unwrap();
@@ -1681,16 +1965,26 @@ mod quantized_tests {
         let dir = tempfile::tempdir().unwrap();
         let (d, n) = (128, 20_000);
         let mut r = Rng(9);
-        let query: Vec<f32> = (0..d).map(|j| if j == 5 { 50.0 } else { r.unit() }).collect();
-        for spiky in [false, true] {
-            let path = temp(&dir, &format!("auto{spiky}.idx"));
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Spike {
+            None,
+            /// One coordinate about as long as the rest of the vector together,
+            /// shared by every row, as in ada-002: the center removes it.
+            Shared,
+            /// One that differs between rows, so it swallows the code scale.
+            Varied,
+        }
+        for spike in [Spike::None, Spike::Shared, Spike::Varied] {
+            let size = if spike == Spike::Varied { 50.0 } else { 4.0 };
+            let query: Vec<f32> = (0..d).map(|j| if j == 5 { size } else { r.unit() }).collect();
+            let path = temp(&dir, &format!("auto{spike:?}.idx"));
             let (mut w, reader) = FlatIndex::create(&path, NonZeroUsize::new(d).unwrap(), n).unwrap();
             for i in 0..n {
                 let mut v: Vec<f32> = (0..d).map(|_| r.unit()).collect();
-                if spiky {
-                    // One huge shared coordinate, as in ada-002 embeddings:
-                    // it swallows the code scale.
-                    v[5] = 50.0;
+                match spike {
+                    Spike::None => {}
+                    Spike::Shared => v[5] = size,
+                    Spike::Varied => v[5] = if i % 4 == 0 { -size } else { size },
                 }
                 w.write_at(i as u64, &v).unwrap();
             }
@@ -1699,7 +1993,7 @@ mod quantized_tests {
             };
             let (got, stats) = run(10, None, Strategy::Auto);
             assert!(same(&got, &run(10, None, Strategy::Exhaustive).0));
-            assert_eq!(stats.quantized, !spiky, "spiky={spiky}");
+            assert_eq!(stats.quantized, spike != Spike::Varied, "{spike:?}: {stats:?}");
 
             // Asking for every row, or for more than exist, prunes nothing.
             for k in [n, usize::MAX] {
@@ -1796,9 +2090,9 @@ mod quantized_tests {
         dir.path().join(name)
     }
 
-    /// Rewrite a fresh v4 file as the v3 build would have left it: the same
-    /// vector region, no codes, both header slots saying version 3.
-    fn make_v3(path: &Path, d: usize, cap: usize, rows: &[Vec<f32>], garbage_tail: bool) {
+    /// Rewrite a fresh file as an older build would have left it: no centers,
+    /// for v3 no codes either, and both header slots saying `version`.
+    fn make_old(version: u32, path: &Path, d: usize, cap: usize, rows: &[Vec<f32>], garbage_tail: bool) {
         {
             let (mut w, _r) = FlatIndex::create(path, NonZeroUsize::new(d).unwrap(), cap).unwrap();
             for (i, v) in rows.iter().enumerate() {
@@ -1807,35 +2101,51 @@ mod quantized_tests {
             w.sync().unwrap();
         }
         let mut bytes = std::fs::read(path).unwrap();
-        let v3_len = VECTORS_OFFSET + cap * d * F32_BYTES;
+        let l = layout(d, cap).unwrap();
+        let old_len = if version == V4 {
+            for (i, v) in rows.iter().enumerate() {
+                let at = |region: usize, size: usize| region + i * size..region + (i + 1) * size;
+                let (mut c, mut f) = (vec![0u8; l.code_stride], vec![0u8; l.code_stride]);
+                let (p, q) = quant::quantize_row(v, None, &mut c, &mut f);
+                bytes[at(l.codes, l.code_stride)].copy_from_slice(&c);
+                bytes[at(l.refine, l.code_stride)].copy_from_slice(&f);
+                bytes[at(l.params, PARAM_BYTES)].copy_from_slice(&p.to_le_bytes());
+                bytes[at(l.refine_params, REFINE_BYTES)].copy_from_slice(&q.to_le_bytes());
+            }
+            l.refine_params + cap * REFINE_BYTES
+        } else {
+            VECTORS_OFFSET + cap * d * F32_BYTES
+        };
         if garbage_tail {
             // A crash mid-upgrade: the file was extended and partly filled,
             // but the header never switched.
+            let from = if version == V4 { l.codes } else { old_len };
             let mut r = Rng(5);
-            for b in &mut bytes[v3_len..] {
+            for b in &mut bytes[from..] {
                 *b = r.next() as u8;
             }
         } else {
-            bytes.truncate(v3_len);
+            bytes.truncate(old_len);
         }
         for slot in 0..2 {
             let base = slot_offset(slot);
-            bytes[base + F_VERSION..base + F_VERSION + 4].copy_from_slice(&3u32.to_le_bytes());
+            write_u32(&mut bytes, base + F_VERSION, version);
+            write_u32(&mut bytes, base + F_CENTERS, 0);
             let crc = crc32(&bytes[base..base + SLOT_CRC_COVERAGE]);
-            bytes[base + F_CRC..base + F_CRC + 4].copy_from_slice(&crc.to_le_bytes());
+            write_u32(&mut bytes, base + F_CRC, crc);
         }
         std::fs::write(path, &bytes).unwrap();
     }
 
     #[test]
-    fn a_v3_index_is_upgraded_in_place_and_searches_exactly() {
-        for garbage_tail in [false, true] {
+    fn an_older_index_is_upgraded_in_place_and_searches_exactly() {
+        for (version, garbage_tail) in [(3, false), (3, true), (4, false), (4, true)] {
             let dir = tempfile::tempdir().unwrap();
             let path = temp(&dir, "old.idx");
             let (d, cap) = (96, 700);
             let mut r = Rng(11);
             let rows: Vec<Vec<f32>> = (0..600).map(|_| (0..d).map(|_| r.unit()).collect()).collect();
-            make_v3(&path, d, cap, &rows, garbage_tail);
+            make_old(version, &path, d, cap, &rows, garbage_tail);
 
             let (_w, reader) = FlatIndex::open(&path).unwrap();
             assert_eq!(reader.len(), 600);
@@ -1851,16 +2161,152 @@ mod quantized_tests {
                 let (got, stats) = reader
                     .search_with(&q, 7, None, None, &opts(Strategy::Quantized, 2))
                     .unwrap();
-                assert!(stats.quantized && same(&got, &want), "garbage_tail={garbage_tail}");
+                assert!(stats.quantized && same(&got, &want), "v{version} garbage_tail={garbage_tail}");
             }
             drop((_w, reader));
             let bytes = std::fs::read(&path).unwrap();
             assert_eq!(bytes.len(), layout(d, cap).unwrap().total);
-            // One slot is v4 now; the reopen picks it and needs no upgrade.
+            // One slot is current now; the reopen picks it and needs no upgrade.
             let versions: Vec<u32> = (0..2).map(|s| read_u32(&bytes, slot_offset(s) + F_VERSION)).collect();
             assert!(versions.contains(&VERSION), "{versions:?}");
             let (_w, reader) = FlatIndex::open(&path).unwrap();
             assert_eq!(reader.len(), 600);
         }
+    }
+
+    /// Rows sharing one large coordinate, like ada-002's.
+    fn spiked(d: usize, n: usize, seed: u64) -> Vec<Vec<f32>> {
+        let mut r = Rng(seed);
+        (0..n)
+            .map(|_| (0..d).map(|j| if j == 5 { 50.0 } else { r.unit() }).collect())
+            .collect()
+    }
+
+    /// Both strategies agree for a few queries; returns the mean `refined`.
+    fn agree(reader: &Reader, d: usize, seed: u64) -> usize {
+        let mut r = Rng(seed);
+        let mut refined = 0;
+        for _ in 0..8 {
+            let q: Vec<f32> = (0..d).map(|_| r.unit()).collect();
+            let run = |s| reader.search_with(&q, 7, None, None, &opts(s, 2)).unwrap();
+            let (got, stats) = run(Strategy::Quantized);
+            assert!(stats.quantized && same(&got, &run(Strategy::Exhaustive).0));
+            refined += stats.refined;
+        }
+        refined / 8
+    }
+
+    #[test]
+    fn centers_survive_a_reopen_and_a_damaged_one_costs_only_speed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = temp(&dir, "centers.idx");
+        let (d, n) = (128, 6000);
+        let rows = spiked(d, n, 3);
+        let dim = NonZeroUsize::new(d).unwrap();
+        let batch: Vec<(u64, &[f32])> = rows.iter().enumerate().map(|(i, v)| (i as u64, &v[..])).collect();
+        {
+            let (mut w, reader) = FlatIndex::create(&path, dim, n + 10).unwrap();
+            w.write_many(&batch).unwrap();
+            assert_eq!(w.centers, 2, "one at 256 rows, one at 4096");
+            assert!(agree(&reader, d, 1) < n / 5);
+            w.sync().unwrap();
+        }
+        {
+            let (mut w, reader) = FlatIndex::open(&path).unwrap();
+            assert_eq!(w.centers, 2);
+            assert!(reader.inner.centers().take(2).all(|c| c.is_some()));
+            assert!(agree(&reader, d, 2) < n / 5);
+            w.write_at(n as u64, &rows[0]).unwrap();
+            agree(&reader, d, 3);
+        }
+        // Flip one bit of the second center: its rows are all re-scored.
+        let at = layout(d, n + 10).unwrap().centers + center_stride(d) + 9;
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[at] ^= 0x40;
+        std::fs::write(&path, &bytes).unwrap();
+        let (_w, reader) = FlatIndex::open(&path).unwrap();
+        assert_eq!(reader.inner.centers().filter(|c| c.is_some()).count(), 1);
+        assert!(agree(&reader, d, 4) >= n - 4096);
+    }
+
+    /// Crash after rows were coded against a center no checkpoint covers:
+    /// replay rewrites those rows, and the center with them.
+    #[test]
+    fn a_center_past_the_last_checkpoint_is_rebuilt_by_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = temp(&dir, "replay.idx");
+        let (d, n) = (128, 1000);
+        let rows = spiked(d, n, 8);
+        {
+            let (mut w, _r) = FlatIndex::create(&path, NonZeroUsize::new(d).unwrap(), n).unwrap();
+            for (i, v) in rows.iter().enumerate() {
+                if i == 100 {
+                    w.sync().unwrap();
+                }
+                w.write_at(i as u64, v).unwrap();
+            }
+            assert_eq!(w.centers, 1);
+        }
+        // The center itself reached the disk torn.
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[layout(d, n).unwrap().centers + 2] ^= 1;
+        std::fs::write(&path, &bytes).unwrap();
+
+        let (mut w, reader) = FlatIndex::open(&path).unwrap();
+        assert_eq!((w.centers, reader.len()), (0, 100));
+        agree(&reader, d, 1);
+        for (i, v) in rows.iter().enumerate().skip(100) {
+            w.write_at(i as u64, v).unwrap();
+        }
+        assert_eq!(w.centers, 1);
+        assert!(agree(&reader, d, 2) < n / 2);
+        w.sync().unwrap();
+        drop((w, reader));
+        let (_w, reader) = FlatIndex::open(&path).unwrap();
+        assert!(reader.inner.centers().next().unwrap().is_some());
+        agree(&reader, d, 3);
+    }
+
+    /// A header may only count centers a flush covered: one picked between
+    /// `sync_data` and `stage_watermark` must wait for the next checkpoint.
+    #[test]
+    fn a_header_never_claims_a_center_that_was_not_flushed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = temp(&dir, "claim.idx");
+        let (mut w, _r) = FlatIndex::create(&path, NonZeroUsize::new(8).unwrap(), 400).unwrap();
+        for i in 0..256 {
+            w.write_at(i, &[i as f32; 8]).unwrap();
+        }
+        let (count, lsn) = w.begin_checkpoint();
+        w.sync_data().unwrap();
+        w.write_at(256, &[1.0; 8]).unwrap();
+        assert_eq!(w.centers, 1);
+        w.stage_watermark(count, lsn).unwrap();
+        w.sync_header().unwrap();
+        let claimed = |w: &Writer| {
+            let bytes = std::fs::read(&path).unwrap();
+            read_slot(&bytes, w.active_slot).unwrap().centers
+        };
+        assert_eq!(claimed(&w), 0);
+        w.sync().unwrap();
+        assert_eq!(claimed(&w), 1);
+    }
+
+    /// The data moves after the first center was picked: still exact, and the
+    /// next center catches up.
+    #[test]
+    fn data_that_drifts_from_its_center_stays_exact() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = temp(&dir, "drift.idx");
+        let (d, n) = (64, 9000);
+        let mut r = Rng(21);
+        let (mut w, reader) = FlatIndex::create(&path, NonZeroUsize::new(d).unwrap(), n).unwrap();
+        for i in 0..n {
+            let at = if i < 400 { 30.0 } else { -30.0 };
+            let v: Vec<f32> = (0..d).map(|_| at + r.unit()).collect();
+            w.write_at(i as u64, &v).unwrap();
+        }
+        assert_eq!(w.centers, 2);
+        agree(&reader, d, 5);
     }
 }

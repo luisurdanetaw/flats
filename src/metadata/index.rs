@@ -346,6 +346,16 @@ impl MetadataInner {
             applied_lsn: Lsn(0),
         }
     }
+
+    /// Whether a live row holds `value` in `col`. Tested in place: copying
+    /// `live`, or a snapshot of it, would cost O(rows) per key.
+    fn is_key_taken(&self, col: ColumnId, value: &Value) -> Result<bool> {
+        let store = self
+            .columns
+            .get(col as usize)
+            .ok_or(Error::UnknownColumn { column: col })?;
+        Ok(!store.lookup_eq(col, value)?.is_disjoint(&self.live))
+    }
 }
 
 /// The single mutator. NOT Clone, NOT Sync-shared — exactly one exists per
@@ -538,13 +548,7 @@ impl Writer {
     ///
     /// Masked by `live` on purpose: a key retired by a DELETE is free again.
     pub fn is_key_taken(&self, col: ColumnId, value: &Value) -> Result<bool> {
-        let inner = self.lock();
-        let store = inner
-            .columns
-            .get(col as usize)
-            .ok_or(Error::UnknownColumn { column: col })?;
-        let holders = store.lookup_eq(col, value)?;
-        Ok(!(holders & inner.live.clone()).is_empty())
+        self.lock().is_key_taken(col, value)
     }
 
     /// Every LIVE row holding any of `values` in `col` — what an UPSERT
@@ -798,6 +802,16 @@ impl Reader {
         Ok(bm & live.bitmap())
     }
 
+    /// Whether any LIVE row holds `value` in `col` right now: the early
+    /// refusal of a duplicate key, before the insert is logged. Only the
+    /// commit thread's own [`Writer::is_key_taken`] is authoritative, since
+    /// this answer can change as soon as it is given.
+    ///
+    /// Takes no snapshot, so it costs the same however many rows there are.
+    pub fn is_key_taken(&self, col: ColumnId, value: &Value) -> Result<bool> {
+        self.lock().is_key_taken(col, value)
+    }
+
     /// Ordinals where `col <op> value`, masked to `live`. TEXT columns yield
     /// empty (defense-in-depth). Snapshot required — see
     /// [`lookup_eq`](Self::lookup_eq).
@@ -880,6 +894,12 @@ pub struct LiveSet {
     /// Sized to the highest live ordinal, not to capacity — an ordinal past the
     /// end is simply not live.
     bits: Box<[u64]>,
+}
+
+impl AsRef<[u64]> for LiveSet {
+    fn as_ref(&self) -> &[u64] {
+        &self.bits
+    }
 }
 
 impl LiveSet {

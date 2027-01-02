@@ -74,3 +74,9 @@ harness = false
 [[bench]]
 name = "search_file"
 harness = false
+
+# Tests run the search bounds over millions of rows; unoptimized, that took the
+# 4-core CI machines past their time limit. Debug assertions and overflow
+# checks stay on.
+[profile.dev]
+opt-level = 1

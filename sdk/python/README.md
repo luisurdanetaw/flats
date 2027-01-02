@@ -287,6 +287,8 @@ db.set_timeout(2.0)        # stop any statement running longer than 2 s
 db.set_timeout(None)       # off again (the default)
 
 db.interrupt()             # stop everything running right now, from any thread
+
+db.set_strict_search(True) # never miss a row, not even 1 search in a trillion; ~3x slower on large collections
 ```
 
 A stopped statement raises `flats.Interrupted`, and nothing it would have

@@ -532,6 +532,22 @@ pub unsafe extern "C" fn flats_interrupt(db: *const flats_db) -> i32 {
     })
 }
 
+/// `int flats_set_strict_search(flats_db *db, int strict)`
+///
+/// # Safety
+/// `db` is NULL or a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn flats_set_strict_search(db: *const flats_db, strict: i32) -> i32 {
+    guard(|| {
+        // SAFETY: forwarded from this function's own contract.
+        let handle = unsafe { arg_ref(db, "db") }?;
+        with_db(&handle.db, |db| {
+            db.set_strict_search(strict != 0);
+            Ok(())
+        })
+    })
+}
+
 /// `int flats_set_statement_timeout_ms(flats_db *db, int64_t ms)`
 ///
 /// # Safety

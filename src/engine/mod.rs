@@ -54,12 +54,14 @@ use std::time::Duration;
 
 mod compact;
 pub mod cursor;
+mod sketcher;
 
 pub use crate::engine::compact::CompactionOptions;
 use crate::engine::compact::{Compactor, Epoch, GateGuard, Shared, WriteGate};
 use crate::engine::cursor::Cursor;
 use crate::error::{Error, Result};
 use crate::index::index::{FlatIndex, Ordinal, Reader, SearchResult, Writer};
+use crate::index::search::{SearchOptions, Strategy};
 use roaring::RoaringBitmap;
 
 use crate::metadata::common::{ColumnId, Row, Schema, Value};
@@ -1712,6 +1714,8 @@ pub struct Db {
     compaction: Arc<Shared>,
     /// The background compactor, unless `CompactionOptions::enabled` is off.
     compactor: Option<Compactor>,
+    /// Builds the 1-bit search codes, and knows whether they are wanted.
+    sketcher: sketcher::Sketcher,
     /// One past the highest collection id ever issued; shared with the
     /// applier, which advances it as creates land. Ids are never reused.
     /// Serializes CREATE COLLECTION's "make the files, then log" so two
@@ -2107,6 +2111,19 @@ impl Db {
             None
         };
 
+        // 7. The builder of 1-bit search codes, idle until a search needs it.
+        let sketcher = match sketcher::Sketcher::spawn(SharedCatalog::clone(&catalog)) {
+            Ok(sketcher) => sketcher,
+            Err(e) => {
+                if let Some(compactor) = compactor {
+                    compactor.stop();
+                }
+                flusher.stop();
+                wal.shutdown();
+                return Err(e.into());
+            }
+        };
+
         Ok(Db {
             catalog,
             ddl: Mutex::new(()),
@@ -2116,6 +2133,7 @@ impl Db {
             epoch,
             compaction,
             compactor,
+            sketcher,
             create_lock: Mutex::new(()),
             next_id,
             limits: RwLock::new(Limits::default()),
@@ -2736,8 +2754,66 @@ impl Db {
         // bare SEARCH could rank a vector that a scan issued at the same instant
         // would not show — one collection, two answers.
         let live = coll.live.resolve();
-        coll.reader
-            .search_filtered(query, k, Some(live.bits()), None)
+        self.rank(&coll, query, k, live, None)
+    }
+
+    /// The one way the engine searches: rank the rows of `coll` that are in
+    /// `live`, and in `allowed` if given.
+    fn rank(
+        &self,
+        coll: &Collection,
+        query: &[f32],
+        k: usize,
+        live: Arc<meta::LiveSet>,
+        allowed: Option<Arc<RoaringBitmap>>,
+    ) -> Result<Vec<SearchResult>> {
+        self.sketcher.searched(coll);
+        let opts = SearchOptions {
+            threads: None,
+            strategy: if self.sketcher.strict() {
+                Strategy::Strict
+            } else {
+                Strategy::Auto
+            },
+        };
+        let (hits, _) = coll
+            .reader
+            .search_owned(query, k, live, allowed, &opts)?;
+        Ok(hits)
+    }
+
+    /// [`rank`](Self::rank), for the query layer, which goes by id.
+    pub(crate) fn rank_rows(
+        &self,
+        collection: u32,
+        query: &[f32],
+        k: usize,
+        live: Arc<meta::LiveSet>,
+        allowed: Option<Arc<RoaringBitmap>>,
+    ) -> Result<Vec<SearchResult>> {
+        self.rank(&*self.collection(collection)?, query, k, live, allowed)
+    }
+
+    /// Whether searches may only use bounds that hold in every case. Off by
+    /// default, and never needed for ordinary use.
+    ///
+    /// By default, a search of a large collection first rules rows out by a
+    /// bound that fails with a known, tiny probability: at most one search in
+    /// a trillion (10^12) misses a row that belongs in its answer, whatever
+    /// the data. The scores and the order are exact either way. With `true`,
+    /// searches use only bounds that cannot fail: about 2 to 4 times slower
+    /// on a few hundred thousand embeddings, and without the memory the codes
+    /// take (about `dimensions / 8 + 12` bytes per row).
+    ///
+    /// Applies to searches started after the call, until the database is
+    /// closed; it is not stored.
+    pub fn set_strict_search(&self, strict: bool) {
+        self.sketcher.set_strict(strict);
+    }
+
+    /// The current setting; see [`set_strict_search`](Self::set_strict_search).
+    pub fn strict_search(&self) -> bool {
+        self.sketcher.strict()
     }
 
     /// Brute-force top-`k` search within `collection`, restricted to `allowed`.
@@ -2760,8 +2836,7 @@ impl Db {
     ) -> Result<Vec<SearchResult>> {
         let coll = self.collection(collection)?;
         let live = coll.live.resolve();
-        coll.reader
-            .search_filtered(query, k, Some(live.bits()), Some(allowed))
+        self.rank(&coll, query, k, live, Some(Arc::new(allowed.clone())))
     }
 
     /// Create a new collection through the WAL (Phase 6): DDL is a mutation,
@@ -3153,6 +3228,7 @@ impl Db {
     /// Graceful shutdown: stop the flusher, take one final checkpoint so reopen
     /// is fast and the WAL is trimmed, then drain and join the WAL thread.
     pub fn close(mut self) -> Result<()> {
+        self.sketcher.stop();
         self.stop_compactor();
         if let Some(flusher) = self.flusher.take() {
             flusher.stop();
@@ -3206,8 +3282,9 @@ impl Db {
             // caller error.
             return Ok(());
         };
-        let live = coll.live.resolve();
-        if !coll.meta.lookup_eq(key, value, &live)?.is_empty() {
+        // Asked of the key's own rows. Resolving a liveness snapshot here would
+        // rebuild it after every commit, making each insert cost O(rows).
+        if coll.meta.is_key_taken(key, value)? {
             return Err(Error::DuplicateKey {
                 column: Self::key_name(&coll.config.schema, key),
                 value: render_key(value),
@@ -3324,6 +3401,7 @@ impl Drop for Db {
         // If the caller didn't `close()`, still tear down cleanly: stop the
         // flusher and join the WAL thread. We skip the final checkpoint here —
         // the WAL is durable, so the next open just replays a longer tail.
+        self.sketcher.stop();
         self.stop_compactor();
         if let Some(flusher) = self.flusher.take() {
             flusher.stop();
@@ -5822,6 +5900,35 @@ mod tests {
         );
         assert!(live.cached().is_none(), "nothing should be cached");
 
+        db.close().unwrap();
+    }
+
+    /// The same gate for a KEYED collection, whose inserts also check the key.
+    /// That check once resolved a snapshot per insert, so 400k rows in, one
+    /// insert cost the rebuild of a 400k-row liveness set.
+    #[test]
+    fn keyed_writes_materialize_nothing() {
+        let rows = write_only_rows();
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(dir.path(), &[cfg_keyed(0, 2, 2 * rows + 8)], manual_opts()).unwrap();
+        let live = live_handle(&db, 0);
+        let row = |k: usize| vec![(0, Value::Int(k as i64))];
+
+        for k in 0..rows {
+            db.insert(0, &[k as f32, 0.0], row(k)).unwrap();
+        }
+        let v = [0.5, 0.0];
+        db.insert_many(0, (rows..rows + 20).map(|k| (v.to_vec(), row(k))).collect())
+            .unwrap();
+        // The check still answers from the rows that are live right now.
+        let taken = db.insert(0, &v, row(1));
+        assert!(matches!(taken, Err(Error::DuplicateKey { .. })), "{taken:?}");
+        db.delete(0, 1).unwrap();
+        db.insert(0, &v, row(1)).unwrap();
+        let taken = db.insert(0, &v, row(1));
+        assert!(matches!(taken, Err(Error::DuplicateKey { .. })), "{taken:?}");
+
+        assert_eq!(live.materializations(), 0, "a keyed write built a snapshot");
         db.close().unwrap();
     }
 }

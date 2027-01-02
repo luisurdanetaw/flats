@@ -228,6 +228,17 @@ class TestLimits(Base):
         self.db.set_timeout(None)
         self.assertEqual(len(self.db.search("docs", [1, 0, 0], k=1)), 1)
 
+    def test_strict_search_gives_the_same_answers(self):
+        self.db.insert("docs", [{"id": f"d{i}", "vector": [1, i, 0], "year": i, "score": 0.0} for i in range(50)])
+        want = list(self.db.search("docs", [1, 1, 0], k=5))
+        self.db.set_strict_search(True)
+        self.assertEqual(list(self.db.search("docs", [1, 1, 0], k=5)), want)
+        self.db.set_strict_search(False)
+        self.assertEqual(list(self.db.search("docs", [1, 1, 0], k=5)), want)
+        self.db.close()
+        with self.assertRaises(flats.FlatsError):
+            self.db.set_strict_search(True)
+
     def test_interrupt_stops_a_running_cursor(self):
         self.db.insert("docs", [{"id": f"d{i}", "vector": [1, 0, 0], "year": i, "score": 0.0} for i in range(50)])
         cur = self.db.query("SELECT id FROM docs;", chunk_rows=1)

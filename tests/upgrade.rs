@@ -135,16 +135,71 @@ fn it_keeps_working_and_its_files_are_upgraded() {
         5,
         "so is the catalog"
     );
-    // The index upgrades in place at open (v3 -> v4: 4-bit codes added), and
-    // the close's checkpoint rewrites the other header slot at v4 too.
+    // The index upgrades in place at open (v3 -> v5: codes and centers added),
+    // and the close's checkpoint rewrites the other header slot at v5 too.
     let idx = dir.path().join("collection-0/vectors.idx");
-    assert_eq!(version(&idx, 4), 4, "the vector index, slot A");
-    assert_eq!(version(&idx, 4096 + 4), 4, "the vector index, slot B");
+    assert_eq!(version(&idx, 4), 5, "the vector index, slot A");
+    assert_eq!(version(&idx, 4096 + 4), 5, "the vector index, slot B");
 
     let db = Db::open(dir.path(), &[], DbOptions::default()).unwrap();
     let mut want = expected();
     want.insert("d1".into(), (1999, 0.0, "new".into(), vec![1.0, 1.0, 1.0]));
     assert_eq!(docs(&db), want);
     assert_eq!(db.collections().len(), 2);
+    db.close().unwrap();
+}
+
+/// `tests/fixtures/index4/`: vector index v4 (codes without centers), also
+/// left by a crash. Every vector shares a coordinate of 100.
+#[test]
+fn a_version_4_vector_index_is_upgraded_and_searches_exactly() {
+    let vector = |k: i64| [100.0, (k % 7) as f32, (k % 11 - 5) as f32, k as f32 / 64.0];
+    let dir = fixture("index4");
+    let idx = dir.path().join("collection-0/vectors.idx");
+    assert_eq!(version(&idx, 4), 4, "the fixture is what it claims");
+
+    let check = |db: &Db, keys: &[i64]| {
+        for q in [
+            [1.0f32, 0.5, -2.0, 0.25],
+            [-1.0, 3.0, 1.0, -1.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ] {
+            let score = |k: i64| -> f32 { vector(k).iter().zip(q).map(|(a, b)| a * b).sum() };
+            let mut want: Vec<f32> = keys.iter().map(|&k| score(k)).collect();
+            want.sort_by(|a, b| b.total_cmp(a));
+            want.truncate(12);
+            let sql = format!("SEARCH TOP 12 NEAREST TO {q:?} FROM docs RETURNING k;");
+            let got: Vec<f32> = db
+                .execute(&sql)
+                .unwrap()
+                .map(|r| match r.unwrap().0.as_slice() {
+                    [RegValue::Int(k)] => {
+                        assert!(keys.contains(k), "{k} is not live");
+                        score(*k)
+                    }
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            assert_eq!(got, want, "query {q:?}");
+        }
+    };
+
+    let mut keys: Vec<i64> = (0..620).filter(|k| ![17, 18].contains(k)).collect();
+    {
+        let db = Db::open(dir.path(), &[], DbOptions::default()).expect("opens");
+        check(&db, &keys);
+        let v = vector(620);
+        db.execute(&format!(
+            "INSERT INTO docs (k, vector, tag) VALUES (620, {v:?}, 't');"
+        ))
+        .unwrap();
+        keys.push(620);
+        check(&db, &keys);
+        db.close().unwrap();
+    }
+    assert_eq!(version(&idx, 4), 5, "slot A");
+    assert_eq!(version(&idx, 4096 + 4), 5, "slot B");
+    let db = Db::open(dir.path(), &[], DbOptions::default()).unwrap();
+    check(&db, &keys);
     db.close().unwrap();
 }

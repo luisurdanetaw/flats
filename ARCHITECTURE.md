@@ -52,28 +52,39 @@ On disk:
 
 ### Layout
 
-An mmap'd file (format v4): two header pages (slot A on page 0, slot B on
+An mmap'd file (format v5): two header pages (slot A on page 0, slot B on
 page 1), then the page-aligned `f32 * dim * capacity` vector region, then four
-derived regions, each page-aligned and indexed by ordinal like the vectors:
+derived regions, each page-aligned and indexed by ordinal like the vectors, and
+a few centers:
 
 ```text
 vectors                f32 × dim                 per row   the data
 codes                  4 bits × dim (128-dim blocks)         tier 1
-row parameters         16 bytes                              tier 1 scale, ‖x − x̂‖, ‖x̂‖, flags
+row parameters         16 bytes                              tier 1 scale, ‖x − x̂‖, ‖x̂‖, flags (incl. which center)
 refinement codes       4 bits × dim                          tier 2: codes of x − x̂
 refinement parameters  16 bytes                              tier 2 scale, ‖x − x̂ − r̂‖, ‖x̂ + r̂‖
+centers                f32 × dim + CRC           6 per file    averages rows are coded against
 ```
 
 A vector's **ordinal is its position** — `vectors_offset + ordinal*dim*4` — not
 an append counter. That positional identity is what makes replay idempotent
-(see below). The codes are a pure function of the vector, written by the same
-`write_at` before the row is published, so replay, compaction and backup carry
-them along with no code of their own. A v3 file (vectors only) is upgraded in
-place at open.
+(see below). The codes are derived from the vector (and a center), written by
+the same `write_at` before the row is published, so replay, compaction and
+backup carry them along with no code of their own. A v3 file (vectors only) or
+a v4 one (no centers) is upgraded in place at open.
+
+**Centers.** Embeddings share a large common part, which says nothing about the
+ranking but uses up a 4-bit code's precision. So rows are coded as `x − c`,
+where `c` is the average of up to 1,024 rows, and a query adds `q·c` back. The
+writer picks a center when the index reaches 256 rows, and a new one each time
+it has grown 16-fold, for the rows that follow; each row records the one it
+used, so nothing is ever re-coded. A center is flushed before a header counts
+it, and carries a CRC. If it is unreadable, its rows are re-scored exactly.
 
 ### Search (`search.rs`, `quant.rs`)
 
-Still exact, still a pass over every admitted row — but over its 4-bit codes,
+This is the search small collections and strict databases use; the 1-bit pass
+below goes in front of it on large ones. Still exact, still a pass over every admitted row — but over its 4-bit codes,
 an eighth of the vector's bytes:
 
 1. **Bound** (parallel over row ranges). An integer dot product of the row's
@@ -94,9 +105,74 @@ for bit (`quantized_tests` pits them against each other). The data decides
 only how many rows pass 2 reads, never what comes back. At 1M × 768 random
 vectors: ~2% reach pass 2, ~40 are read as `f32`.
 
+#### The 1-bit pass (`one_bit.rs`, `sketch.rs`)
+
+Collections of 32,768 rows or more, with 64 to 4,096 dimensions, get a third,
+coarser tier in front: 1 bit per dimension, a quarter of the 4-bit codes'
+bytes. At one bit a worst-case bound rules out nothing, so this tier uses a
+probabilistic one, with a chance of failure that is calculated rather than
+hoped for. `sketch.rs` has the derivation; in short:
+
+- Every vector (minus a center) is turned by one uniformly random rotation,
+  and only the signs are kept. Whatever the data, the part of a row its signs
+  miss then points in a random direction, and a random direction in hundreds of
+  dimensions is nearly perpendicular to the query. How far off an estimate can
+  be follows a known distribution.
+- The query is rounded to 4 bits per dimension, up or down at random, so that
+  rounding errors are independent and average out (Hoeffding).
+- Each row's bound is set so that it is too low with probability at most
+  `10⁻¹² / k`. Only the `k` rows that belong in the answer can make it wrong by
+  being dropped, so a search misses a row with probability at most **10⁻¹²**,
+  however many rows there are.
+
+The threshold is always a score `k` rows were measured to reach, and what the
+1-bit tier keeps goes through the 4-bit tiers and the `f32` kernel, so scores
+and order are exact. `Db::set_strict_search(true)` turns the tier off, which
+leaves only bounds that hold in every case.
+
+**The codes live in memory only** (`dim / 8 + 12` bytes per row; 108 MB at
+1M × 768, plus `4 × dim²` bytes for the rotation). There is no file format, no
+recovery, and nothing here can damage a database. The `flats-sketcher` thread
+builds them from the stored vectors once a search asks (about 10 s of a quarter
+of a 16-thread CPU at 1M × 768); until then, and for the newest rows (fewer
+than 1,024), searches use the 4-bit codes. They are built anew after an open
+and after a compaction. The rotation comes from the operating system's
+randomness and never leaves the process: the guarantee assumes nobody picks
+rows or queries knowing it.
+
+On data the tier cannot help with (a sample of 2,048 rows says so), the two
+passes above run instead.
+
+#### Shared scans (`desk.rs`, `crew.rs`)
+
+Concurrent searches compete for memory bandwidth, and they all read the same
+codes. So 1-bit searches of one index meet at its `Desk`, which works like
+group commit: a search that finds nobody scanning starts at once; those that
+arrive meanwhile queue, and when the scan ends the first of them leads the next
+one for up to 32. Nobody waits for company.
+
+- **What is shared** is the pass over the codes, with bounds computed for up to
+  four searches side by side. Everything that decides an answer stays with its
+  search: snapshot, filter, `k`, threshold, and failure probability (each
+  search's bound of 10⁻¹² holds on its own).
+- **Who may share:** only searches whose codes come from the same rotation. One
+  that began just after a rebuild waits for the next scan.
+- **Stopping:** each search checks its own interrupt and deadline, both in the
+  queue and, per 1,024 rows, on board. A stopped search leaves; the others go
+  on. A leader that leaves passes the lead on.
+- **A panic** in a scan reaches the search that led it; the others run again by
+  themselves with the 4-bit codes.
+
+The `crew` is the process's pool of helper threads: started when needed, never
+more than the hardware has, gone after five idle seconds. A helper holds the
+index only while it works, so closing and compaction never wait for an idle
+one. Strict and exhaustive searches still start their own threads.
+
+#### When codes do not pay
+
 On some data the bounds rule out almost nothing (near-duplicate rows, or
-embeddings with one dominant coordinate, such as ada-002), and two passes would
-cost more than one. So a search first tries the bounds on up to 256 rows and
+a few huge coordinates that differ from row to row), and two passes would cost
+more than one. So a search first tries the bounds on up to 256 rows and
 runs the plain exhaustive scan when they look too weak. Real embeddings can be
 measured with `benches/search_file.rs`.
 

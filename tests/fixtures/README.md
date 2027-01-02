@@ -39,3 +39,25 @@ fn make_fixture() {
     drop(db); // a crash: the WAL keeps the tail
 }
 ```
+
+## `index4/`
+
+Written by `main` at bbdfeb7: vector index v4 (4-bit codes, no centers), WAL
+v7. 600 rows checkpointed, then 20 inserts and a delete only in the log.
+Generated from that build's Python SDK with the script below, then deleting
+`LOCK`:
+
+```python
+import os, sys
+import flats
+db = flats.Database(sys.argv[1])
+db.execute("CREATE COLLECTION docs (k INT PRIMARY KEY, vector VECTOR(4), tag TEXT) WITH (capacity = 700);")
+def row(k): return {"k": k, "vector": [100.0, k % 7, k % 11 - 5, k / 64], "tag": f"t{k % 3}"}
+db.insert("docs", [row(k) for k in range(600)])
+db.execute("DELETE FROM docs WHERE k = 17;")
+db.close()  # a checkpoint
+db = flats.Database(sys.argv[1])
+db.insert("docs", [row(k) for k in range(600, 620)])  # only in the log
+db.execute("DELETE FROM docs WHERE k = 18;")
+os._exit(0)  # a crash: the log keeps the tail
+```

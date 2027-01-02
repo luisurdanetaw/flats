@@ -343,6 +343,17 @@ class DatabaseTest {
         assertThrows(FlatsException.InvalidArgument.class, () -> db.setTimeout(Duration.ZERO));
     }
 
+    @Test
+    void strictSearchGivesTheSameAnswers() {
+        insertMany(500);
+        String sql = "SEARCH TOP 5 NEAREST TO [1.0, 1.0] FROM docs RETURNING n;";
+        var want = db.execute(sql).rows();
+        db.setStrictSearch(true);
+        assertEquals(want, db.execute(sql).rows());
+        db.setStrictSearch(false);
+        assertEquals(want, db.execute(sql).rows());
+    }
+
     // -- lifecycle ----------------------------------------------------------
 
     @Test

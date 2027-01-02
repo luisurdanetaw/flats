@@ -414,6 +414,27 @@ describe('streaming', () => {
 });
 
 describe('limits', () => {
+  test('strict search gives the same answers', async () => {
+    const dir = tmpdir();
+    const db = new flats.Database(path.join(dir, 'db'));
+    db.execute(SCHEMA);
+    db.insert('docs', rows(50));
+    const want = db.search('docs', [1, 1, 0], { k: 5 }).rows;
+    for (const strict of [true, false]) {
+      db.setStrictSearch(strict);
+      assert.deepEqual(db.search('docs', [1, 1, 0], { k: 5 }).rows, want);
+    }
+    assert.throws(() => db.setStrictSearch(1), TypeError);
+    db.close();
+    assert.throws(() => db.setStrictSearch(true), flats.FlatsError);
+    const adb = await flats.open(path.join(dir, 'db'));
+    adb.setStrictSearch(true);
+    assert.deepEqual((await adb.search('docs', [1, 1, 0], { k: 5 })).rows, want);
+    await adb.close();
+    assert.throws(() => adb.setStrictSearch(true), flats.FlatsError);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
   test('a timeout stops a search; interrupt stops a running iterator', async () => {
     const dir = tmpdir();
     const db = new flats.Database(path.join(dir, 'db'));

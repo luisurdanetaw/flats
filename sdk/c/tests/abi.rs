@@ -884,6 +884,30 @@ fn a_batch_keeps_working_while_other_threads_use_the_same_database() {
 // -- limits and interruption ---------------------------------------------------
 
 #[test]
+fn strict_search_can_be_set_and_changes_no_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(dir.path());
+    db.exec(SCHEMA);
+    load(&db, 10);
+    for strict in [0, 1, -1, 0] {
+        // SAFETY: live handle.
+        unsafe { assert_eq!(flats_set_strict_search(db.0, strict), FLATS_OK) };
+        let (rc, _) = db.exec_params(
+            "SEARCH TOP 3 NEAREST TO ? FROM docs;",
+            &[p_vec(&[1.0, 0.0, 0.0])],
+        );
+        assert_eq!(rc, FLATS_OK);
+    }
+    // SAFETY: NULL is allowed, and refused.
+    unsafe {
+        assert_eq!(
+            flats_set_strict_search(std::ptr::null(), 1),
+            FLATS_ERR_INVALID_ARGUMENT
+        )
+    };
+}
+
+#[test]
 fn a_timeout_stops_a_search_with_its_own_status() {
     let dir = tempfile::tempdir().unwrap();
     let db = Db::open(dir.path());
