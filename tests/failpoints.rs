@@ -232,13 +232,18 @@ fn sweep_one(seed: u64, mode: Mode) -> u64 {
                 // poisoned, the error says the record is durable, and the
                 // next open applies it. Hold the engine to that message.
                 let after = sim.model.clone();
+                //
+                // And a CREATE or DROP whose catalog write failed DID happen:
+                // its record is in the log, and the next checkpoint writes the
+                // catalog again.
                 let committed = matches!(&result, Err(e) if e.contains("unapplied"));
-                sim.model = if committed {
+                let happened = result.is_ok() && matches!(op, Op::Create(_) | Op::Drop(_));
+                sim.model = if committed || happened {
                     after
                 } else {
                     model_without(&before)
                 };
-                if op.is_write() {
+                if op.is_write() && !happened {
                     assert!(result.is_err(), "{ctx}: the failure was not reported");
                 }
                 if committed {
@@ -610,4 +615,219 @@ fn a_failing_background_checkpoint_is_reported_once_and_its_recovery_too() {
         stats.checkpoint_failures
     );
     assert!(recovered >= 1, "the recovery was reported: {seen:?}");
+}
+
+// ---------------------------------------------------------------------------
+// A catalog that can't be written
+// ---------------------------------------------------------------------------
+
+const OTHER: &str =
+    "CREATE COLLECTION other (id INT PRIMARY KEY, vector VECTOR(2)) WITH (capacity = 10);";
+
+fn names(db: &Db) -> Vec<String> {
+    let mut names: Vec<String> = db.collections().into_iter().map(|c| c.name).collect();
+    names.sort();
+    names
+}
+
+/// A full disk while writing catalog.snap used to halt the database. The
+/// record is already in the log, so the statement stands, and the next
+/// checkpoint writes the catalog. Crash or close at any point after it.
+#[test]
+fn a_create_and_a_drop_survive_a_catalog_that_cannot_be_written() {
+    let _g = serial();
+    for site in ["catalog.before_write", "snapshot.before_rename"] {
+        for checkpoints in 0..3 {
+            let dir = tempfile::tempdir().unwrap();
+            let db = fresh(dir.path());
+            insert(&db, 1).unwrap();
+            db.execute(OTHER).unwrap();
+            db.execute("INSERT INTO other (id, vector) VALUES (1, [1, 0]);")
+                .unwrap();
+            db.checkpoint().unwrap();
+
+            // The drop: gone at once, its files kept while the catalog names it.
+            failpoint::arm(site, 0);
+            db.execute("DROP COLLECTION other;")
+                .expect("the drop stands");
+            assert_eq!(names(&db), ["t"]);
+            assert!(dir.path().join("collection-1").exists());
+            // The create: usable at once, under the freed name. It writes its
+            // own two snapshots before it is logged; let those through.
+            failpoint::arm(
+                site,
+                if site == "snapshot.before_rename" {
+                    2
+                } else {
+                    0
+                },
+            );
+            db.execute(OTHER).expect("the create stands");
+            db.execute("INSERT INTO other (id, vector) VALUES (7, [1, 0]);")
+                .unwrap();
+            insert(&db, 2).expect("no halt");
+            assert!(db.stats().halted.is_none());
+
+            for n in 0..checkpoints {
+                if n == 0 {
+                    // Still no room: the log must keep both records.
+                    failpoint::arm("catalog.before_write", 0);
+                    assert!(db.checkpoint().is_err());
+                } else {
+                    db.checkpoint().unwrap();
+                    assert!(!dir.path().join("collection-1").exists(), "files cleared");
+                }
+            }
+            failpoint::disarm();
+            drop(db); // a crash
+            for _ in 0..2 {
+                let db = Db::open(dir.path(), &[], opts()).unwrap();
+                assert_eq!(names(&db), ["other", "t"]);
+                assert_eq!(ids(&db, "t"), vec![1, 2]);
+                assert_eq!(ids(&db, "other"), vec![7]);
+                assert!(!dir.path().join("collection-1").exists());
+                db.close().unwrap();
+            }
+        }
+    }
+}
+
+/// A compaction renumbers rows, so it first writes a catalog that is behind;
+/// if it can't, nothing is compacted and nothing is lost.
+#[test]
+fn a_compaction_waits_for_a_catalog_that_is_behind() {
+    let _g = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(dir.path(), &[], opts()).unwrap();
+    failpoint::arm("catalog.before_write", 0);
+    db.execute("CREATE COLLECTION t (id INT PRIMARY KEY, vector VECTOR(2), s TEXT) WITH (capacity = 1000);")
+        .unwrap();
+    for id in 0..6 {
+        insert(&db, id).unwrap();
+    }
+    db.execute("DELETE FROM t WHERE id < 3;").unwrap();
+    failpoint::arm("catalog.before_write", 0);
+    assert!(db.compact_now(0).is_err());
+    assert_eq!(ids(&db, "t"), vec![3, 4, 5]);
+    assert!(
+        db.compact_now(0).unwrap(),
+        "the catalog can be written again"
+    );
+    insert(&db, 9).unwrap();
+    drop(db); // a crash
+    let db = Db::open(dir.path(), &[], opts()).unwrap();
+    assert_eq!(ids(&db, "t"), vec![3, 4, 5, 9]);
+    db.close().unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// The cleanup after a failure fails too
+// ---------------------------------------------------------------------------
+
+/// A log write fails, and so does taking it back out. Nothing can be said
+/// about the end of the file, so the log stops until a reopen reads it.
+#[test]
+fn a_write_that_cannot_be_taken_back_halts_the_log() {
+    let _g = serial();
+    for site in ["wal.before_write", "wal.torn_write", "wal.before_fsync"] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = fresh(dir.path());
+        insert(&db, 1).unwrap();
+        failpoint::arm(site, 0);
+        failpoint::arm_also("wal.roll_back", 0);
+        assert!(insert(&db, 2).is_err());
+        let err = insert(&db, 3).expect_err("halted").to_string();
+        assert!(err.contains("reopen the database"), "{err}");
+        assert!(db.checkpoint().is_err(), "nor may the log be cut");
+        assert!(db.stats().halted.is_some());
+        assert_eq!(ids(&db, "t"), vec![1], "reads carry on");
+        drop(db);
+        let db = Db::open(dir.path(), &[], opts()).unwrap();
+        let got = ids(&db, "t");
+        // The failed write may have reached the disk whole.
+        assert!(
+            got == [1] || (site == "wal.before_fsync" && got == [1, 2]),
+            "{site}: {got:?}"
+        );
+        insert(&db, 4).unwrap();
+        db.close().unwrap();
+    }
+}
+
+/// Every way the two renames of a compaction can fail. Where the old
+/// directory can be put back, the database carries on; where it can't, it
+/// halts and says why, and a reopen finds every row.
+#[test]
+#[cfg(not(windows))] // there, a pointer file commits a compaction
+fn a_compaction_that_fails_between_its_renames_loses_nothing() {
+    if std::env::var_os("FLATS_POINTER_FLIP").is_some() {
+        return; // nor here
+    }
+    let _g = serial();
+    let cases: [(&'static str, bool, Option<&str>); 5] = [
+        ("compact.sync_set_aside", false, None),
+        ("compact.commit", false, None),
+        ("compact.sync_set_aside", true, Some("could not restore")),
+        ("compact.commit", true, Some("could not restore")),
+        ("compact.sync_commit", false, Some("durable")),
+    ];
+    for (site, stuck, halts) in cases {
+        let ctx = format!("{site}, stuck {stuck}");
+        let dir = tempfile::tempdir().unwrap();
+        let db = fresh(dir.path());
+        for id in 0..6 {
+            insert(&db, id).unwrap();
+        }
+        db.execute("DELETE FROM t WHERE id < 3;").unwrap();
+        failpoint::arm(site, 0);
+        if stuck {
+            failpoint::arm_also("compact.put_back", 0);
+        }
+        assert!(db.compact_now(0).is_err(), "{ctx}");
+        assert_eq!(ids(&db, "t"), vec![3, 4, 5], "{ctx}");
+        let mut expect = vec![3, 4, 5];
+        if let Some(why) = halts {
+            let err = insert(&db, 9).expect_err("halted").to_string();
+            assert!(err.contains(why), "{ctx}: {err}");
+        } else {
+            insert(&db, 9).unwrap();
+            expect.push(9);
+            assert!(db.compact_now(0).unwrap(), "{ctx}: it works the next time");
+        }
+        drop(db); // a crash
+        let db = Db::open(dir.path(), &[], opts()).unwrap();
+        assert_eq!(ids(&db, "t"), expect, "{ctx}");
+        insert(&db, 20).unwrap();
+        db.close().unwrap();
+    }
+}
+
+/// A backup that fails partway leaves the destination as it was, and the
+/// database unharmed.
+#[test]
+fn a_backup_that_fails_partway_cleans_up() {
+    let _g = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let db = fresh(dir.path());
+    insert(&db, 1).unwrap();
+    db.execute(OTHER).unwrap();
+    for existed in [false, true] {
+        let dest = out.path().join(format!("backup-{existed}"));
+        if existed {
+            std::fs::create_dir(&dest).unwrap();
+        }
+        failpoint::arm("backup.before_collection", 1);
+        assert!(db.backup(&dest).is_err());
+        assert_eq!(dest.exists(), existed);
+        if existed {
+            assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 0);
+        }
+        insert(&db, 2 + i64::from(existed)).unwrap();
+        db.backup(&dest).expect("it works the next time");
+        let copy = Db::open(&dest, &[], opts()).unwrap();
+        assert_eq!(ids(&copy, "t"), ids(&db, "t"));
+        copy.close().unwrap();
+    }
+    db.close().unwrap();
 }

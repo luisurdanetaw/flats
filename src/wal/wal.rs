@@ -989,7 +989,12 @@ fn commit_batch<A: Apply>(
         // If even that fails, nothing about the file's tail can be promised:
         // poison the log (the Postgres answer to fsync failure) so every later
         // write is refused until a reopen recovers from what's really on disk.
-        match crate::osfs::truncate_log(file, path, start).and_then(|()| file.sync_data()) {
+        let roll_back = || -> io::Result<()> {
+            fail_point!("wal.roll_back");
+            crate::osfs::truncate_log(file, path, start)?;
+            file.sync_data()
+        };
+        match roll_back() {
             Ok(()) => *next_lsn = batch_start_lsn,
             Err(rollback) => {
                 let _ = poison.set(Poison {

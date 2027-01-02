@@ -50,7 +50,7 @@
 //! 0       4     magic       b"TUP0"
 //! 4       4     version     u32 = 1
 //! 8       8     last_lsn    u64
-//! 16      4     body_len    u32
+//! 16      4     body_len    u32, the low 32 bits: a body can pass 4 GiB
 //! 20      var   body        bincode((Schema, Vec<Slot>))
 //! end-4   4     crc32       over ALL preceding bytes
 //! ```
@@ -171,13 +171,20 @@ impl TupleStore {
     /// initial `checkpoint(Lsn(0))` so `open` never sees a missing file for
     /// an existing collection.
     pub fn create(dir: &Path, schema: Schema) -> Result<(Writer, Reader)> {
+        Self::create_at(dir, schema, Lsn(0))
+    }
+
+    /// `create`, as if checkpointed through `lsn`: replay passes over every
+    /// record up to it, on this open and every later one.
+    pub(crate) fn create_at(dir: &Path, schema: Schema, lsn: Lsn) -> Result<(Writer, Reader)> {
         let inner = Arc::new(Mutex::new(TupleInner::empty(schema)));
         let mut writer = Writer {
             inner: inner.clone(),
             dir: dir.to_path_buf(),
         };
         let reader = Reader { inner };
-        writer.checkpoint(Lsn(0))?;
+        writer.advance_applied_lsn(lsn);
+        writer.checkpoint(lsn)?;
         Ok((writer, reader))
     }
 
@@ -312,7 +319,7 @@ impl Writer {
         // Plain data into memory — no fallible step today, but surfaced rather
         // than unwrapped (same reasoning as Record::encode in wal.rs).
         let body = bincode::serialize(&(&inner.schema, &inner.slots)).map_err(io::Error::other)?;
-        buf.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&stored_len(body.len()).to_le_bytes());
         buf.extend_from_slice(&body);
 
         let crc = crc32(&buf);
@@ -354,6 +361,27 @@ impl Reader {
     }
 }
 
+/// The `body_len` field for a body of `len` bytes: its low 32 bits.
+fn stored_len(len: usize) -> u32 {
+    (len as u64 & u64::from(u32::MAX)) as u32
+}
+
+/// The body in `head`, a snapshot without its trailing CRC.
+///
+/// The body is everything after the fixed fields: the file's own size says how
+/// long it is, and the CRC has vouched for every byte. `body_len` can only
+/// confirm it, because it wraps past 4 GiB. Taking it at its word made every
+/// larger snapshot unreadable, after the log had been cut to match it.
+fn body_of(head: &[u8]) -> Result<&[u8]> {
+    let corrupt = |why: &str| Error::CorruptSnapshot(why.into());
+    let (fixed, body) = head.split_at_checked(20).ok_or_else(|| corrupt("truncated"))?;
+    let claimed = u32::from_le_bytes(fixed[16..].try_into().map_err(|_| corrupt("truncated"))?);
+    if stored_len(body.len()) != claimed {
+        return Err(corrupt("the body length does not match the file"));
+    }
+    Ok(body)
+}
+
 /// Inverse of encode_snapshot. The trailing CRC is verified FIRST (see 4a's
 /// decode_snapshot for the rationale); any failure below is CorruptSnapshot,
 /// which `open` turns into the empty-at-Lsn(0) fallback.
@@ -383,14 +411,7 @@ fn decode_snapshot(bytes: &[u8]) -> Result<(TupleInner, Lsn)> {
     let last_lsn = Lsn(u64::from_le_bytes(
         head[8..16].try_into().map_err(|_| corrupt("truncated"))?,
     ));
-    let body_len =
-        u32::from_le_bytes(head[16..20].try_into().map_err(|_| corrupt("truncated"))?) as usize;
-    let body = head
-        .get(20..20 + body_len)
-        .ok_or_else(|| corrupt("body length overruns file"))?;
-    if head.len() != 20 + body_len {
-        return Err(corrupt("trailing bytes"));
-    }
+    let body = body_of(head)?;
 
     let (schema, slots): (Schema, Vec<Slot>) =
         bincode::deserialize(body).map_err(|e| Error::CorruptSnapshot(format!("body: {e}")))?;
@@ -451,6 +472,21 @@ mod tests {
             (1, Value::Float(b)),
             (2, Value::Text(c.into())),
         ]
+    }
+
+    /// A body past 4 GiB, whose stored length has wrapped, is found whole.
+    /// The zeroed buffer is never read, so it takes up no real memory.
+    #[test]
+    #[cfg(all(target_os = "linux", target_pointer_width = "64", not(miri)))]
+    fn a_body_over_four_gib_is_found_whole() {
+        const BODY: usize = (1 << 32) + 12_345;
+        let mut head = vec![0u8; 20 + BODY];
+        head[16..20].copy_from_slice(&12_345u32.to_le_bytes());
+        assert_eq!(stored_len(BODY), 12_345);
+        assert_eq!(body_of(&head).unwrap().len(), BODY);
+        assert!(body_of(&head[..head.len() - 1]).is_err(), "a byte short");
+        assert!(body_of(&head[..20 + 12_344]).is_err());
+        assert!(body_of(&head[..19]).is_err());
     }
 
     static_assertions::assert_not_impl_any!(Writer: Clone);

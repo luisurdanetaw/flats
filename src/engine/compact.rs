@@ -697,6 +697,7 @@ impl IndexApplier {
             graves,
             ..
         } = flip;
+        self.catch_up_catalog()?;
         // Up to the commit point nothing the database depends on has changed;
         // a failure just throws the staged copy away.
         let staged = build_dir(&self.dir, id).map_err(to_io)?;
@@ -777,10 +778,27 @@ impl IndexApplier {
         let retired = retired_dir(&self.dir, id);
         fail_point!("compact.before_flip");
 
-        if let Err(e) = fs::rename(&live, &retired).and_then(|()| sync_dir(&self.dir)) {
+        let set_aside = || -> io::Result<()> {
+            fs::rename(&live, &retired)?;
+            fail_point!("compact.sync_set_aside");
+            sync_dir(&self.dir)
+        };
+        let put_back = || -> io::Result<()> {
+            fail_point!("compact.put_back");
+            fs::rename(&retired, &live)
+        };
+        let commit = || -> io::Result<()> {
+            fail_point!("compact.commit");
+            fs::rename(&staged, &live)
+        };
+        let sync_commit = || -> io::Result<()> {
+            fail_point!("compact.sync_commit");
+            sync_dir(&self.dir)
+        };
+        if let Err(e) = set_aside() {
             // If the rename itself landed, put it back; the old generation's
             // writers are still the ones in use.
-            if !live.exists() && fs::rename(&retired, &live).is_err() {
+            if !live.exists() && put_back().is_err() {
                 self.halt(id, "could not restore the collection directory", &e);
                 return Err(e);
             }
@@ -797,8 +815,8 @@ impl IndexApplier {
             self.halt(id, "failpoint", &e);
             return Err(e);
         }
-        if let Err(e) = fs::rename(&staged, &live) {
-            if fs::rename(&retired, &live).is_err() {
+        if let Err(e) = commit() {
+            if put_back().is_err() {
                 self.halt(id, "could not restore the collection directory", &e);
             } else {
                 let _ = fs::remove_dir_all(&staged);
@@ -807,7 +825,7 @@ impl IndexApplier {
         }
         // COMMITTED. A dir fsync failure now leaves the rename's durability
         // unknown, so the only safe move is to log nothing further.
-        if let Err(e) = sync_dir(&self.dir) {
+        if let Err(e) = sync_commit() {
             self.halt(id, "could not make the compacted collection durable", &e);
             return Err(e);
         }

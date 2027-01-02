@@ -195,8 +195,8 @@ jobs:
   # file there (src/engine/compact.rs). FLATS_POINTER_FLIP makes the test build
   # do the same here, under the whole suite, the fault points and SIGKILL.
   #
-  # The skipped tests look for the files of a just-compacted collection where a
-  # rename puts them; tests/pointer_flip.rs has the counterpart of each.
+  # The skipped test is about the renames themselves; tests/pointer_flip.rs has
+  # its counterpart.
   pointer-flip:
     name: test (pointer compaction)
     runs-on: ubuntu-latest
@@ -214,14 +214,12 @@ jobs:
         run: >
           cargo test --locked --
           --skip a_crash_between_the_renames_rolls_back_and_replays
-          --skip a_damaged_store_in_a_compacted_collection_refuses_even_with_a_full_log
-          --skip salvage_of_a_compacted_collection_never_misplaces_rows
       - name: Crash at every step
         run: cargo test --release --locked --features failpoints --test failpoints
 
   # ── macOS and Windows ──────────────────────────────────────────────────────
   # The engine, the fault points and every SDK. Skipped, and why:
-  #   - three tests on Windows, as in `pointer-flip` above;
+  #   - one test on Windows, as in `pointer-flip` above;
   #   - the C smoke test and the Java jar-contents test name Linux's library
   #     file. macOS runs the C program in a step of its own, and every Java
   #     test loads the library out of the jar anyway;
@@ -248,7 +246,7 @@ jobs:
         shell: bash
     env:
       SKIP: >-
-        ${{ startsWith(matrix.os, 'windows') && '--skip a_crash_between_the_renames_rolls_back_and_replays --skip a_damaged_store_in_a_compacted_collection_refuses_even_with_a_full_log --skip salvage_of_a_compacted_collection_never_misplaces_rows --skip durability_syscalls_are_ordered_for_power_loss' || '' }}
+        ${{ startsWith(matrix.os, 'windows') && '--skip a_crash_between_the_renames_rolls_back_and_replays --skip durability_syscalls_are_ordered_for_power_loss' || '' }}
     steps:
       - uses: actions/checkout@v4
       - name: Install stable toolchain

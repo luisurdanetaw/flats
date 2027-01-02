@@ -9,7 +9,7 @@
 //! `tests/failpoints.rs` crashes the engine at every step of a checkpoint, a
 //! commit, a compaction flip, a WAL truncation and a catalog write.
 //!
-//! One point is armed at a time, process-wide. Tests that arm one must not
+//! What is armed is process-wide. Tests that arm one must not
 //! run concurrently with each other.
 
 use std::collections::BTreeMap;
@@ -35,14 +35,25 @@ pub const SITES: &[&str] = &[
     "index.create.before_header",
 ];
 
+/// Points inside the cleanup after another failure, or ones only some systems
+/// have: a sweep that fails one thing at a time can't reach them.
+pub const CLEANUP_SITES: &[&str] = &[
+    "wal.roll_back",
+    "compact.sync_set_aside",
+    "compact.put_back",
+    "compact.commit",
+    "compact.sync_commit",
+    "backup.before_collection",
+];
+
 struct State {
-    /// The armed point, and how many hits to let through before failing.
-    armed: Option<(&'static str, u64)>,
+    /// The armed points, and how many hits to let through before failing.
+    armed: Vec<(&'static str, u64)>,
     hits: BTreeMap<&'static str, u64>,
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
-    armed: None,
+    armed: Vec::new(),
     hits: BTreeMap::new(),
 });
 static FIRED: AtomicU64 = AtomicU64::new(0);
@@ -54,12 +65,18 @@ fn state() -> std::sync::MutexGuard<'static, State> {
 /// Make `site` fail on its `skip + 1`-th hit from now (and only then).
 /// Replaces any point already armed.
 pub fn arm(site: &'static str, skip: u64) {
-    state().armed = Some((site, skip));
+    state().armed = vec![(site, skip)];
 }
 
-/// Disarm the armed point, if any.
+/// Arm `site` as well as what is armed already, so that the cleanup after the
+/// first failure can fail too.
+pub fn arm_also(site: &'static str, skip: u64) {
+    state().armed.push((site, skip));
+}
+
+/// Disarm every armed point.
 pub fn disarm() {
-    state().armed = None;
+    state().armed.clear();
 }
 
 /// How many times any failpoint has fired in this process.
@@ -76,18 +93,16 @@ pub fn hits(site: &str) -> u64 {
 pub fn hit(site: &'static str) -> io::Result<()> {
     let mut s = state();
     *s.hits.entry(site).or_insert(0) += 1;
-    match &mut s.armed {
-        Some((armed, skip)) if *armed == site => {
-            if *skip > 0 {
-                *skip -= 1;
-                return Ok(());
-            }
-            s.armed = None;
-            FIRED.fetch_add(1, Ordering::SeqCst);
-            Err(io::Error::other(format!("failpoint {site}")))
-        }
-        _ => Ok(()),
+    let Some(at) = s.armed.iter().position(|(armed, _)| *armed == site) else {
+        return Ok(());
+    };
+    if s.armed[at].1 > 0 {
+        s.armed[at].1 -= 1;
+        return Ok(());
     }
+    s.armed.remove(at);
+    FIRED.fetch_add(1, Ordering::SeqCst);
+    Err(io::Error::other(format!("failpoint {site}")))
 }
 
 // ---------------------------------------------------------------------------

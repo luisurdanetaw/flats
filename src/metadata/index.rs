@@ -384,13 +384,20 @@ impl MetadataIndex {
     /// exists" state to reason about, and Phase 4c's CreateCollection replay
     /// stays idempotent.
     pub fn create(dir: &Path, schema: Schema) -> Result<(Writer, Reader)> {
+        Self::create_at(dir, schema, Lsn(0))
+    }
+
+    /// `create`, as if checkpointed through `lsn`: replay passes over every
+    /// record up to it, on this open and every later one.
+    pub(crate) fn create_at(dir: &Path, schema: Schema, lsn: Lsn) -> Result<(Writer, Reader)> {
         let inner = Arc::new(Mutex::new(MetadataInner::empty(schema)));
         let mut writer = Writer {
             inner: inner.clone(),
             dir: dir.to_path_buf(),
         };
         let reader = Reader { inner };
-        writer.checkpoint(Lsn(0))?;
+        writer.advance_applied_lsn(lsn);
+        writer.checkpoint(lsn)?;
         Ok((writer, reader))
     }
 

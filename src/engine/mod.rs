@@ -269,7 +269,7 @@ fn collection_dir(dir: &Path, id: u32) -> PathBuf {
 fn open_collection(
     dir: &Path,
     cfg: &CollectionConfig,
-    salvage: bool,
+    salvage: Option<u64>,
     must_exist: bool,
 ) -> Result<(CollectionWriters, Collection, u64)> {
     // An interrupted compaction can leave the directory mid-swap; resolve that
@@ -281,11 +281,6 @@ fn open_collection(
     open_collection_with(&home, cfg, salvage, must_exist)
 }
 
-/// The watermark `open_collection` reports for a collection salvage had to
-/// recreate from nothing: "skip every record the log already holds for it".
-/// `Db::open` swaps it for the log's real last LSN.
-const RECREATED: u64 = u64::MAX;
-
 /// `open_collection` against an explicit directory — the canonical one, or a
 /// compaction's staging copy. Never salvages: both of its other callers open
 /// directories they just created.
@@ -293,7 +288,7 @@ fn open_collection_in(
     cdir: &Path,
     cfg: &CollectionConfig,
 ) -> Result<(CollectionWriters, Collection, u64)> {
-    open_collection_with(cdir, cfg, false, false)
+    open_collection_with(cdir, cfg, None, false)
 }
 
 /// The store file names, for `open_collection_with`'s refusals.
@@ -331,19 +326,30 @@ const TUPLES_FILE: &str = "tuples.snap";
 ///   checkpointed ones. A lost vector index is not salvageable: without the
 ///   vectors there's nothing to salvage onto.
 ///
+/// A damaged header slot in the vector index makes it fall back to the older
+/// one, which is how a torn header write is survived: then the other stores are
+/// no further along. If they ARE, the newest header is the lost one, and with it
+/// how many vectors there are: refused like a lost store (salvage starts from
+/// the survivors' watermark). If nothing survives to compare with, the older
+/// header proves nothing, so it never passes for "never checkpointed".
+///
 /// All three files missing is a collection being materialized for the first
 /// time — unless `must_exist`: `Db::open` passes it for every collection the
 /// catalog lists, because a collection's files are created BEFORE it is
 /// registered (both by CREATE COLLECTION and by open()-registration). For one
 /// of those, no files at all means the directory was lost, which is refused
 /// like any other lost store; salvage recreates it empty and has it skip
-/// every record the log already holds for it ([`RECREATED`]), since replaying
+/// every record the log already holds for it, since replaying
 /// a lost generation's records into fresh files could place them on the wrong
 /// rows.
+///
+/// `salvage` is the log's last LSN, or `None` to refuse. It is the floor when
+/// nothing is left to say which of the log's records still fit the files: the
+/// directory was missing, or every sign of the last checkpoint is damaged.
 fn open_collection_with(
     cdir: &Path,
     cfg: &CollectionConfig,
-    salvage: bool,
+    salvage: Option<u64>,
     must_exist: bool,
 ) -> Result<(CollectionWriters, Collection, u64)> {
     use crate::metadata::Loaded;
@@ -351,7 +357,7 @@ fn open_collection_with(
     let lost_dir = must_exist && !cdir.join(VECTORS_FILE).exists()
         && !cdir.join(METADATA_FILE).exists()
         && !cdir.join(TUPLES_FILE).exists();
-    if lost_dir && !salvage {
+    if lost_dir && salvage.is_none() {
         let file = format!("{}/", cdir.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned()));
         return Err(lost_store(cfg, &file, &Loaded::Missing, false));
     }
@@ -376,7 +382,7 @@ fn open_collection_with(
         evidence = evidence.max(tuple_loaded.lsn().0);
     }
 
-    let (flat_w, flat_r) = if idx_existed {
+    let (mut flat_w, flat_r) = if idx_existed {
         FlatIndex::open(&idx_path)?
     } else {
         if !fresh && evidence > 0 {
@@ -385,13 +391,32 @@ fn open_collection_with(
         FlatIndex::create(&idx_path, cfg.schema.vector().dim, cfg.capacity)?
     };
     let flat_lsn = flat_w.checkpoint_lsn();
+    let survivors = evidence;
     evidence = evidence.max(flat_lsn);
+    let fell_back = flat_w.header_fell_back();
+    let vectors_behind = fell_back && flat_lsn < survivors;
+    let bad_header = Loaded::Corrupt("its newest header does not check out".into());
+    if vectors_behind && salvage.is_none() {
+        return Err(lost_store(cfg, VECTORS_FILE, &bad_header, false));
+    }
 
     let any_lost = lost(&meta_loaded) || lost(&tuple_loaded);
-    let (meta_w, meta_r, tuple_w, tuple_r, watermark) = if !any_lost {
+    let (meta_w, meta_r, tuple_w, tuple_r, watermark) = if let (true, Some(log_end)) =
+        (lost_dir, salvage)
+    {
+        crate::diagnostics::warn(&format!(
+            "salvage: collection '{}' (id {}): its directory was missing; recreated empty",
+            cfg.name, cfg.id
+        ));
+        stamp_vectors(&mut flat_w, log_end)?;
+        let at = Lsn(log_end);
+        let (meta_w, meta_r) = MetadataIndex::create_at(&cdir, cfg.schema.clone(), at)?;
+        let (tuple_w, tuple_r) = TupleStore::create_at(&cdir, cfg.schema.clone(), at)?;
+        (meta_w, meta_r, tuple_w, tuple_r, log_end)
+    } else if !any_lost && !vectors_behind {
         let watermark = flat_lsn.min(meta_loaded.lsn().0).min(tuple_loaded.lsn().0);
         (meta_w, meta_r, tuple_w, tuple_r, watermark)
-    } else if fresh || evidence == 0 {
+    } else if fresh || (evidence == 0 && !fell_back) {
         if !fresh {
             for (file, loaded) in [(METADATA_FILE, &meta_loaded), (TUPLES_FILE, &tuple_loaded)] {
                 if lost(loaded) {
@@ -419,18 +444,40 @@ fn open_collection_with(
             (tuple_w, tuple_r)
         };
         (meta_w, meta_r, tuple_w, tuple_r, 0)
-    } else if salvage {
+    } else if let Some(log_end) = salvage {
         for (file, loaded) in [(METADATA_FILE, &meta_loaded), (TUPLES_FILE, &tuple_loaded)] {
-            if let Loaded::Corrupt(_) = loaded {
+            if matches!(loaded, Loaded::Corrupt(_)) || (vectors_behind && !lost(loaded)) {
                 std::fs::rename(cdir.join(file), cdir.join(format!("{file}.damaged")))?;
             }
             if lost(loaded) {
                 crate::diagnostics::warn(&format!("salvage: {}", lost_store(cfg, file, loaded, true)));
             }
         }
-        let (meta_w, meta_r) = MetadataIndex::create(&cdir, cfg.schema.clone())?;
-        let (tuple_w, tuple_r) = TupleStore::create(&cdir, cfg.schema.clone())?;
-        (meta_w, meta_r, tuple_w, tuple_r, flat_lsn)
+        if vectors_behind {
+            crate::diagnostics::warn(&format!(
+                "salvage: {}",
+                lost_store(cfg, VECTORS_FILE, &bad_header, true)
+            ));
+        }
+        // What replay may not touch: everything the last checkpoint covered.
+        let floor = if !fell_back {
+            flat_lsn
+        } else if survivors > 0 {
+            evidence
+        } else {
+            log_end
+        };
+        // On disk too, or the next open would replay what this one skips.
+        // Liveness is emptied before the values it points at; a crash before
+        // either leaves a lost store beside a watermark above 0, which is
+        // refused and can be salvaged again.
+        if fell_back {
+            stamp_vectors(&mut flat_w, floor)?;
+        }
+        let at = Lsn(floor);
+        let (meta_w, meta_r) = MetadataIndex::create_at(&cdir, cfg.schema.clone(), at)?;
+        let (tuple_w, tuple_r) = TupleStore::create_at(&cdir, cfg.schema.clone(), at)?;
+        (meta_w, meta_r, tuple_w, tuple_r, floor)
     } else {
         let (file, loaded) = if lost(&meta_loaded) {
             (METADATA_FILE, &meta_loaded)
@@ -438,16 +485,6 @@ fn open_collection_with(
             (TUPLES_FILE, &tuple_loaded)
         };
         return Err(lost_store(cfg, file, loaded, false));
-    };
-
-    let watermark = if lost_dir {
-        crate::diagnostics::warn(&format!(
-            "salvage: collection '{}' (id {}): its directory was missing; recreated empty",
-            cfg.name, cfg.id
-        ));
-        RECREATED
-    } else {
-        watermark
     };
 
     // ONE handle, shared by both sides. The applier could reach the read-side
@@ -471,6 +508,15 @@ fn open_collection_with(
         },
         watermark,
     ))
+}
+
+/// Make the vector index durable as checkpointed through `lsn`.
+fn stamp_vectors(flat: &mut Writer, lsn: u64) -> Result<()> {
+    flat.advance_applied_lsn(lsn);
+    let (count, lsn) = flat.begin_checkpoint();
+    flat.sync_data()?;
+    flat.stage_watermark(count, lsn)?;
+    flat.sync_header()
 }
 
 /// The refusal for a store the log can't rebuild — or, when `salvaged`, the
@@ -613,6 +659,14 @@ struct IndexApplier {
     /// generation a collection is. Every later apply and checkpoint refuses,
     /// and the log halts (`Apply::halted`) before writing another frame.
     halted: Option<String>,
+    /// `catalog.snap` lags `registry`: writing it after a CREATE or DROP
+    /// failed. The log still holds the record, and keeps it until a checkpoint
+    /// has written the catalog (`checkpoint` writes it before it reports a
+    /// truncation point), so a restart meanwhile replays it.
+    catalog_behind: bool,
+    /// Dropped collections whose files wait for a catalog that no longer names
+    /// them: a listed collection must have its files.
+    doomed: Vec<u32>,
     /// One past the highest collection id EVER registered — shared with the
     /// `Db`, which assigns ids from it, and persisted in `catalog.snap`.
     ///
@@ -866,7 +920,7 @@ impl Apply for IndexApplier {
         // registration isn't durably on disk yet.
         let cat_lsn = self.catalog_watermark();
         fail_point!("checkpoint.before_catalog");
-        persist_catalog(&self.dir, &self.registry, cat_lsn, self.next_id()).map_err(to_io)?;
+        self.save_catalog()?;
         min_durable = min_durable.min(cat_lsn);
 
         Ok(if min_durable == u64::MAX || min_durable == 0 {
@@ -1072,16 +1126,19 @@ impl IndexApplier {
     /// Apply a `Record::DropCollection`.
     ///
     /// ORDER, and why:
-    ///   1. persist `catalog.snap` without the collection — the COMMIT POINT.
-    ///      From here a restart never opens it again: `next_id` still covers
-    ///      its id, so it reads as dropped, and replay passes over every
-    ///      record of it.
-    ///   2. unpublish it from the read path, so new statements cannot find it.
+    ///   1. unpublish it from the read path, so new statements cannot find it.
     ///      A read already holding it keeps its own handles; unlinked files
     ///      stay mapped until the last one lets go.
-    ///   3. release its writers.
-    ///   4. delete its files. A crash before this leaves them behind, and
-    ///      `Db::open` removes leftovers of dropped ids before anything opens.
+    ///   2. release its writers.
+    ///   3. persist `catalog.snap` without the collection. From here a restart
+    ///      never opens it again: `next_id` still covers its id, so it reads as
+    ///      dropped, and replay passes over every record of it. If the write
+    ///      fails, the next checkpoint retries it; a restart before that opens
+    ///      the collection, whose files are all still there, and replays the
+    ///      drop.
+    ///   4. delete its files, never before step 3. A crash before this leaves
+    ///      them behind, and `Db::open` removes leftovers of dropped ids before
+    ///      anything opens.
     ///
     /// A drop of a collection that is not registered — replay of a drop the
     /// catalog already reflects — only makes sure no files of it remain.
@@ -1089,8 +1146,6 @@ impl IndexApplier {
         if self.registry.iter().any(|c| c.id == id) {
             let registry: Vec<CollectionConfig> =
                 self.registry.iter().filter(|c| c.id != id).cloned().collect();
-            persist_catalog(&self.dir, &registry, self.catalog_watermark(), self.next_id())
-                .map_err(to_io)?;
             self.registry = registry;
 
             let mut guard = self.catalog.write().unwrap_or_else(|e| e.into_inner());
@@ -1101,16 +1156,53 @@ impl IndexApplier {
 
             self.writers.remove(&id);
             self.floors.remove(&id);
+            self.doomed.push(id);
+            self.try_save_catalog();
+        } else if !self.doomed.contains(&id) {
+            self.remove_dropped_files(id);
         }
-        // Best effort: the catalog no longer names it, so a file that will not
-        // go now is a leftover the next open clears — not a reason to halt a
-        // healthy database.
+        Ok(())
+    }
+
+    /// Best effort: the catalog no longer names it, so a file that will not go
+    /// now is a leftover the next open clears — not a reason to halt a healthy
+    /// database.
+    fn remove_dropped_files(&self, id: u32) {
         if let Err(e) = remove_collection_files(&self.dir, id) {
             crate::diagnostics::warn(&format!(
                 "dropped collection {id}: files left for the next open to clear: {e}"
             ));
         }
+    }
+
+    /// Write `catalog.snap` from `registry`, then delete the files of the
+    /// collections it has stopped naming.
+    fn save_catalog(&mut self) -> io::Result<()> {
+        let saved =
+            persist_catalog(&self.dir, &self.registry, self.catalog_watermark(), self.next_id());
+        self.catalog_behind = saved.is_err();
+        saved.map_err(to_io)?;
+        for id in std::mem::take(&mut self.doomed) {
+            self.remove_dropped_files(id);
+        }
         Ok(())
+    }
+
+    /// `save_catalog` after a CREATE or DROP, whose record is already durable
+    /// in the log: a failure (a full disk, say) is left for the next
+    /// checkpoint to retry, not a reason to halt.
+    fn try_save_catalog(&mut self) {
+        if let Err(e) = self.save_catalog() {
+            crate::diagnostics::warn(&format!(
+                "writing {CATALOG_FILE} failed; the next checkpoint retries it: {e}"
+            ));
+        }
+    }
+
+    /// Before a compaction flip. Its rows are renumbered, so the collection
+    /// must not depend on the log to be registered again.
+    pub(super) fn catch_up_catalog(&mut self) -> io::Result<()> {
+        if self.catalog_behind { self.save_catalog() } else { Ok(()) }
     }
 
     /// The backup control job: checkpoint, then copy every file a `Db::open`
@@ -1124,6 +1216,7 @@ impl IndexApplier {
         let up_to = self.checkpoint()?;
         copy_file_synced(&self.dir.join(CATALOG_FILE), &dest.join(CATALOG_FILE))?;
         for cfg in &self.registry {
+            fail_point!("backup.before_collection");
             let from = compact::home_dir(&self.dir, cfg.id).map_err(to_io)?;
             let to = collection_dir(dest, cfg.id);
             std::fs::create_dir_all(&to)?;
@@ -1171,9 +1264,10 @@ impl IndexApplier {
     /// error here would make `Db::open` fail forever.
     ///
     /// All-or-nothing visibility: writers/registry/read-catalog are published
-    /// only after BOTH the stores are materialized AND catalog.snap is
-    /// persisted. On any failure the record stays > `catalog_watermark`, so
-    /// it survives truncation and restart replays it.
+    /// only after the stores are materialized. If that fails the record stays
+    /// above `catalog_watermark`, so it survives truncation and restart replays it.
+    /// catalog.snap is written last; if that fails, the record still survives
+    /// truncation until a checkpoint has written it (see `catalog_behind`).
     fn apply_create(&mut self, lsn: Lsn, config: &CollectionConfig) -> io::Result<()> {
         // Replay meeting the create of a collection that was later dropped.
         // Materializing it only for the drop further down the log to delete
@@ -1199,7 +1293,7 @@ impl IndexApplier {
         }
 
         let materialized = (|| -> Result<(CollectionWriters, Collection)> {
-            let (writers, collection, watermark) = open_collection(&self.dir, config, false, false)?;
+            let (writers, collection, watermark) = open_collection(&self.dir, config, None, false)?;
             self.floors.insert(config.id, watermark);
             // The new collection-{id}/ entry itself must survive a crash: the
             // stores fsync'd their own files, but the parent dir entry is
@@ -1207,18 +1301,6 @@ impl IndexApplier {
             // common case not need healing.)
             crate::osfs::sync_dir(&self.dir)?;
 
-            // Register durably BEFORE publishing anything in memory.
-            let mut registry = self.registry.clone();
-            registry.push(config.clone());
-            registry.sort_by_key(|c| c.id);
-            self.next_id.fetch_max(config.id.saturating_add(1), Ordering::AcqRel);
-            persist_catalog(
-                &self.dir,
-                &registry,
-                self.catalog_watermark(),
-                self.next_id(),
-            )?;
-            self.registry = registry;
             Ok((writers, collection))
         })();
 
@@ -1229,6 +1311,11 @@ impl IndexApplier {
                 return Err(to_io(e));
             }
         };
+
+        self.registry.push(config.clone());
+        self.registry.sort_by_key(|c| c.id);
+        self.next_id.fetch_max(config.id.saturating_add(1), Ordering::AcqRel);
+        self.try_save_catalog();
 
         self.writers.insert(config.id, writers);
         let mut guard = self.catalog.write().unwrap_or_else(|e| e.into_inner());
@@ -1648,7 +1735,7 @@ fn persist_catalog(
 /// open()-registration only materializes ids the catalog doesn't list.
 fn materialize_fresh(dir: &Path, cfg: &CollectionConfig) -> Result<()> {
     remove_collection_files(dir, cfg.id)?;
-    drop(open_collection(dir, cfg, false, false)?);
+    drop(open_collection(dir, cfg, None, false)?);
     crate::osfs::sync_dir(dir)?;
     Ok(())
 }
@@ -1817,7 +1904,8 @@ impl Db {
     /// that is missing, or has lost its header, is replaced by an empty one,
     /// giving up the writes made since the last checkpoint. It does not get
     /// past a damaged or missing `catalog.snap` (the list of collections, which no log
-    /// can rebuild) or a damaged vector index. Use it for one open, then go
+    /// can rebuild) or a vector index that is missing or has lost both of its
+    /// headers. Use it for one open, then go
     /// back to [`open`](Db::open): once salvaged, the database is healthy.
     pub fn open_salvage(
         dir: impl AsRef<Path>,
@@ -1980,23 +2068,16 @@ impl Db {
         let mut min_watermark = u64::MAX;
         let mut floors: HashMap<u32, u64> = HashMap::with_capacity(registry.len());
         let mut highest_lsn = cat_lsn;
+        let log_end = if salvage {
+            Some(crate::wal::wal::last_lsn(&wal_path)?.max(cat_lsn))
+        } else {
+            None
+        };
         for cfg in &registry {
             let (collection_writers, collection, watermark) =
-                open_collection(dir, cfg, salvage, files_first)?;
-            let watermark = if watermark == RECREATED {
-                // Salvage recreated it from nothing: none of the records the
-                // log already holds for it belongs in the new files. Its floor
-                // is the end of the log; it stays out of the global minimum.
-                let end = crate::wal::wal::last_lsn(&Self::wal_path(dir))?;
-                floors.insert(cfg.id, end);
-                None
-            } else {
-                Some(watermark)
-            };
-            if let Some(watermark) = watermark {
-                min_watermark = min_watermark.min(watermark);
-                floors.insert(cfg.id, watermark);
-            }
+                open_collection(dir, cfg, log_end, files_first)?;
+            min_watermark = min_watermark.min(watermark);
+            floors.insert(cfg.id, watermark);
             // The vectors are checkpointed first, so no store is ahead of them.
             highest_lsn = highest_lsn
                 .max(collection_writers.flat.checkpoint_lsn())
@@ -2049,6 +2130,8 @@ impl Db {
             floors,
             epoch: Arc::clone(&epoch),
             halted: None,
+            catalog_behind: false,
+            doomed: Vec::new(),
             next_id: Arc::clone(&next_id),
         };
         let wal = Wal::start_after(&wal_path, applier, skip_through, highest_lsn)?;
