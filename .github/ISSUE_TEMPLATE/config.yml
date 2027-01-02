@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: How to contribute
+    url: https://github.com/luisurdanetaw/flats/blob/main/CONTRIBUTING.md
+    about: Want to fix something? Read this first, then ask for the issue.
