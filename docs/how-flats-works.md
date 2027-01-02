@@ -228,9 +228,38 @@ PASS 2, few rows:
    return the best k (ties: lower ordinal)
 ```
 
+**Large collections get a faster first step.** From 32,768 rows, a background thread builds 1-bit codes: just the sign of each number, after a random rotation.
+
+```
+PASS 0, very cheap, 64 rows at a time, several threads:
+   from the 1-bit codes: an estimate, and an upper bound
+   drop every row whose bound is below a score k rows are known to reach
+                                    │
+                                    └──► the few left go through the 4-bit
+                                         codes and the exact score, as above
+```
+
+- **Is it exact?** Scores and order always are. A row can be wrongly dropped, but the chance is calculated: **at most 1 search in a trillion** misses a row, whatever the data and however many rows.
+- **How can 1 bit be enough?** It never decides the answer, only who is clearly out. The random rotation turns each row's error into plain luck, and luck over hundreds of dimensions is predictable.
+- **Want zero chance?** `set_strict_search(true)` uses only the two passes above.
+- **In memory only,** about 108 bytes per row at 768 dimensions. Built when a search first needs it (about 10 s for 1M rows), and again after an open or a compaction. Searches meanwhile use the 4-bit codes.
+- **Searches share the work.** Most of the time goes into reading the codes, and one reading can serve many searches:
+
+```
+search A arrives   → nobody is scanning: starts at once
+B, C, D arrive     → A is still scanning: they wait
+A is done          → B leads one scan for B, C and D together (up to 32)
+```
+
+  Nobody waits for company, so a lone search loses nothing. Each search keeps its own snapshot, filter, `k` and timeout. At 1M × 768, 32 callers get about 1,800 searches a second instead of 390.
+- **Random numbers don't benefit,** real embeddings do. A sample decides per search.
+
+More on the two passes:
+
 - **4-bit codes** because a scan is limited by memory speed, and they are 1/8 of the bytes.
+- **The average is subtracted first.** Embeddings mostly point the same way, and coding that shared part would waste the 4 bits. Flats codes `row − average` and adds `query · average` back.
 - **Still exact:** each row stores how wrong its code can be, so a dropped row provably couldn't win.
-- **When codes don't help** (near-identical vectors, one huge coordinate), a 256-row sample shows it and a plain scan runs.
+- **When codes don't help** (near-identical vectors, huge coordinates that differ per row), a 256-row sample shows it and a plain scan runs.
 - **No HNSW or IVF:** those are approximate, and need building and tuning.
 - **SIMD:** the best kernel for the CPU is picked on first use (AVX2, AVX-512, NEON or scalar). All give bit-identical results, so an answer never depends on the machine.
 
@@ -378,6 +407,9 @@ Everything random prints its seed, and the seed replays the workload.
 ## 12. Benchmark: Flats and pgvector
 
 pgvector is what most people already use, so it's the comparison that matters.
+**These numbers predate the 1-bit search and shared scans**, so Flats is now faster
+on large collections than the tables here show. They have not been measured again yet.
+
 **In short: exact against exact, Flats is about 70 times faster. Against
 pgvector's approximate index, pgvector is faster and handles far more traffic
 without a filter, but misses some results; Flats never misses one, and wins with
@@ -486,6 +518,8 @@ throughput table.
 | open, apply, checkpoint | `src/engine/mod.rs` |
 | compaction | `src/engine/compact.rs` |
 | vector file, lock-free reads | `src/index/index.rs` |
+| 1-bit search, its bound and the proof | `src/index/one_bit.rs`, `sketch.rs` |
+| sharing scans, helper threads | `src/index/desk.rs`, `crew.rs` |
 | two-pass search, 4-bit codes | `src/index/search.rs`, `quant.rs` |
 | WHERE bitmaps, snapshots | `src/metadata/index.rs` |
 | row values | `src/metadata/tuples.rs` |

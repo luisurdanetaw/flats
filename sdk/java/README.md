@@ -158,6 +158,7 @@ Every error is an unchecked `FlatsException`, with the C status in `code()`:
 ```java
 db.setTimeout(Duration.ofSeconds(2));  // for later statements; null turns it off
 db.interrupt();                        // stops everything running now, from any thread
+db.setStrictSearch(true);              // never miss a row, not even 1 search in a trillion; slower
 db.backup(Path.of("/backups/today"));  // a consistent copy, while the database is in use
 ```
 

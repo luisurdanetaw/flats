@@ -29,13 +29,33 @@
 //! the pruning weaker (more rows get re-scored exactly), never the answer
 //! wrong.
 //!
+//! # Centers
+//! Embeddings tend to share a large common part: one model's vectors all point
+//! roughly the same way, and in OpenAI's ada-002 a single coordinate holds
+//! most of every vector's length. That part says nothing about which row wins,
+//! yet coding it uses up the precision. So a row may be coded relative to a
+//! [`Center`] `c`, the average of a sample of rows. With `y = x − c`,
+//!
+//! ```text
+//!   q·x = q·c + q·y
+//! ```
+//!
+//! The query computes `q·c` once per center, the codes bound `q·y` exactly as
+//! above, and `‖y‖` and its error are smaller than `‖x‖` and its error were.
+//! Each row records which center it used (or none), so ANY center gives a
+//! correct bound, rows coded against different ones can sit side by side, and
+//! a row whose center cannot be read is simply re-scored.
+//!
 //! # Codes
 //! Per row, symmetric levels `-7..=7` times a per-row scale, stored as the
 //! nibble `level + 8` (layout: [`crate::simd::scalar::dot_q4`]). The scale is
 //! chosen per row from a few candidates by the smallest residual — clipping
 //! the largest coordinates is allowed, because the residual that is stored is
 //! the one actually incurred. The query is quantized to `i8` (`-127..=127`)
-//! with its own scale.
+//! with its own scale. A query of a model whose vectors have a few huge
+//! coordinates has them too, and one would take up that whole scale; such
+//! "spikes" (at most [`MAX_SPIKES`]) are left out of the `i8` codes and
+//! multiplied with the row's level at that coordinate directly.
 //!
 //! # Two tiers
 //! The first tier's residual `x − x̂` is itself quantized the same way, into a
@@ -56,6 +76,13 @@ pub(crate) const REFINE_BYTES: usize = 16;
 /// Row flag: no bound could be computed (a non-finite coordinate, or a norm
 /// past [`MAX_NORM`]). Such a row is always re-scored exactly.
 pub(crate) const FLAG_UNBOUNDED: u32 = 1;
+/// Row flags, bits 8..16: the center the codes are relative to. 0 is none,
+/// `n` is center slot `n - 1`.
+const CENTER_SHIFT: u32 = 8;
+const CENTER_MASK: u32 = 0xFF << CENTER_SHIFT;
+
+/// Centers one index can hold.
+pub(crate) const MAX_CENTERS: usize = 6;
 
 /// Largest code level; codes are `-LEVELS..=LEVELS`.
 const LEVELS: f32 = 7.0;
@@ -65,6 +92,12 @@ const OFFSET: i64 = 8;
 const ZERO_BYTE: u8 = 0x88;
 /// Largest query code magnitude.
 const QUERY_LEVELS: f64 = 127.0;
+
+/// Query coordinates handled outside the `i8` codes, at most.
+const MAX_SPIKES: usize = 4;
+/// A query coordinate is a spike when it exceeds this many times the root mean
+/// square of the others. Gaussian-like coordinates stay below it.
+const SPIKE_RATIO: f64 = 6.0;
 
 /// Past this norm a row or query is not quantized. It keeps every product of
 /// two norms (`<= 1e30`) far from `f32` overflow, so the `f32` scores being
@@ -81,7 +114,60 @@ pub(crate) fn code_bytes(dim: usize) -> usize {
     dim.div_ceil(Q4_BLOCK_DIMS) * Q4_BLOCK_BYTES
 }
 
-/// A row's parameters, as stored beside its codes (little-endian).
+/// A point rows are coded relative to (module docs, "Centers").
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Center {
+    vector: Vec<f32>,
+    /// `‖vector‖`, rounded up.
+    norm: f64,
+}
+
+impl Center {
+    /// `None` for a vector no row may be coded against: a non-finite
+    /// coordinate, or a norm past [`MAX_NORM`].
+    pub(crate) fn new(vector: Vec<f32>) -> Option<Center> {
+        let norm = norm(&vector)?;
+        Some(Center { vector, norm })
+    }
+
+    /// The average of `rows`, leaving out those that cannot be coded.
+    pub(crate) fn mean<'a>(dim: usize, rows: impl Iterator<Item = &'a [f32]>) -> Option<Center> {
+        let mut sum = vec![0.0f64; dim];
+        let mut n = 0.0f64;
+        for row in rows.filter(|r| norm(r).is_some()) {
+            n += 1.0;
+            for (s, &v) in sum.iter_mut().zip(row) {
+                *s += f64::from(v);
+            }
+        }
+        if n == 0.0 {
+            return None;
+        }
+        Center::new(sum.iter().map(|s| (s / n) as f32).collect())
+    }
+
+    pub(crate) fn vector(&self) -> &[f32] {
+        &self.vector
+    }
+
+    pub(crate) fn norm(&self) -> f64 {
+        self.norm
+    }
+}
+
+/// `‖v‖` rounded up, or `None` for a vector that is not quantized: a
+/// non-finite coordinate, or a norm past [`MAX_NORM`].
+pub(crate) fn norm(v: &[f32]) -> Option<f64> {
+    if v.iter().any(|x| !x.is_finite()) {
+        return None;
+    }
+    let sq: f64 = v.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
+    let norm = sq.sqrt() * (1.0 + 1e-12);
+    (norm <= MAX_NORM).then_some(norm)
+}
+
+/// A row's parameters, as stored beside its codes (little-endian). With a
+/// center, "`x`" below is the row minus that center.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct RowParams {
     /// The code scale: coordinate ≈ `scale * level`.
@@ -90,17 +176,23 @@ pub(crate) struct RowParams {
     pub resid: f32,
     /// `‖x̂‖`, rounded up.
     pub recon: f32,
-    /// [`FLAG_UNBOUNDED`] or 0.
+    /// [`FLAG_UNBOUNDED`], or the center used (bits 8..16; 0 for none).
     pub flags: u32,
 }
 
 impl RowParams {
-    const UNBOUNDED: RowParams = RowParams {
+    pub(crate) const UNBOUNDED: RowParams = RowParams {
         scale: 0.0,
         resid: 0.0,
         recon: 0.0,
         flags: FLAG_UNBOUNDED,
     };
+
+    /// Whether the codes bound this row's score, center permitting. Any flag
+    /// this build does not know means no.
+    pub(crate) fn bounded(self) -> bool {
+        self.flags & !CENTER_MASK == 0
+    }
 
     pub(crate) fn to_le_bytes(self) -> [u8; PARAM_BYTES] {
         let mut b = [0u8; PARAM_BYTES];
@@ -166,7 +258,6 @@ fn round_up(v: f64) -> f32 {
 }
 
 /// Where dimension `i` lives: (byte index, high nibble?).
-#[cfg(test)]
 fn nibble_at(i: usize) -> (usize, bool) {
     let block = i / Q4_BLOCK_DIMS;
     let within = i % Q4_BLOCK_DIMS;
@@ -278,11 +369,14 @@ fn max_abs(v: &[f32]) -> f32 {
 }
 
 /// Quantize one row into `codes` and `refine` (each exactly [`code_bytes`]
-/// long) and return both tiers' parameters. Deterministic: the same vector
-/// always yields the same bytes, which keeps WAL replay's rewrite of a row a
-/// byte-for-byte no-op.
+/// long) and return both tiers' parameters. Deterministic: the same vector and
+/// center always yield the same bytes.
+///
+/// `center` is a center slot and its value. It is used only if the row is
+/// nearer to it than to the origin.
 pub(crate) fn quantize_row(
     x: &[f32],
+    center: Option<(usize, &Center)>,
     codes: &mut [u8],
     refine: &mut [u8],
 ) -> (RowParams, RefineParams) {
@@ -290,24 +384,32 @@ pub(crate) fn quantize_row(
     debug_assert_eq!(refine.len(), code_bytes(x.len()));
     codes.fill(ZERO_BYTE);
     refine.fill(ZERO_BYTE);
+    if norm(x).is_none() {
+        return (RowParams::UNBOUNDED, RefineParams::ZERO);
+    }
+    let mut xs: Vec<f64> = x.iter().map(|&v| f64::from(v)).collect();
+    let mut flags = 0;
+    if let Some((slot, c)) = center {
+        let moved: Vec<f64> = xs.iter().zip(&c.vector).map(|(v, &c)| v - f64::from(c)).collect();
+        if sum_sq(&moved) < sum_sq(&xs) {
+            xs = moved;
+            flags = (slot as u32 + 1) << CENTER_SHIFT;
+        }
+    }
+    // What tier 1 encodes. Rounding to f32 here costs nothing in correctness:
+    // the residual below is taken from `xs`.
+    let x: Vec<f32> = xs.iter().map(|&v| v as f32).collect();
+    let x = &x[..];
     let zero = RowParams {
         scale: 0.0,
         resid: 0.0,
         recon: 0.0,
-        flags: 0,
+        flags,
     };
-
-    if x.iter().any(|v| !v.is_finite()) {
-        return (RowParams::UNBOUNDED, RefineParams::ZERO);
-    }
-    let xs: Vec<f64> = x.iter().map(|&v| f64::from(v)).collect();
-    let norm = sum_sq(&xs).sqrt();
-    if norm.is_nan() || norm > MAX_NORM {
-        return (RowParams::UNBOUNDED, RefineParams::ZERO);
-    }
     let max = max_abs(x);
     if max == 0.0 {
-        return (zero, RefineParams::ZERO);
+        let resid = norm_up(&xs);
+        return (RowParams { resid, ..zero }, RefineParams { resid, ..RefineParams::ZERO });
     }
     let Some(scale) = best_scale(x, max, &SCALE_FACTORS) else {
         // Every candidate scale underflowed (subnormal coordinates): no
@@ -327,7 +429,7 @@ pub(crate) fn quantize_row(
         scale,
         resid: norm_up(&left),
         recon: norm_up(&rec),
-        flags: 0,
+        flags,
     };
 
     let left32: Vec<f32> = left.iter().map(|&l| l as f32).collect();
@@ -360,9 +462,36 @@ pub(crate) struct QueryCodes {
     norm: f64,
     resid: f64,
     sum: i64,
+    /// Coordinates left out of `codes`: where their nibble is, and their value.
+    spikes: Vec<(usize, bool, f64)>,
+    /// What a row's center adds to its score, by the row's center number:
+    /// `(q·c, ‖c‖)`. Entry 0 is "no center"; `None` is one that is not there.
+    centers: [Option<(f64, f64)>; MAX_CENTERS + 1],
     /// Relative slack: the `f32` kernel's rounding error, as a fraction of
     /// `‖q‖·‖x‖`, plus room for this module's own f64 rounding.
     rel: f64,
+}
+
+/// Zero the spikes of a query in place. Returns where their nibbles are, with
+/// their values, and the largest magnitude left.
+fn take_spikes(q: &mut [f64]) -> (Vec<(usize, bool, f64)>, f64) {
+    let mut spikes = Vec::new();
+    loop {
+        let (at, max) = q.iter().enumerate().fold((0, 0.0f64), |(at, max), (i, v)| {
+            if v.abs() > max { (i, v.abs()) } else { (at, max) }
+        });
+        if max == 0.0 || spikes.len() == MAX_SPIKES {
+            return (spikes, max);
+        }
+        let others: f64 = q.iter().enumerate().filter(|&(i, _)| i != at).map(|(_, v)| v * v).sum();
+        let rms = (others / (q.len().max(2) - 1) as f64).sqrt();
+        if max <= SPIKE_RATIO * rms {
+            return (spikes, max);
+        }
+        let (byte, high) = nibble_at(at);
+        spikes.push((byte, high, q[at]));
+        q[at] = 0.0;
+    }
 }
 
 /// Whether a stored scale is one `quantize_row` could have written. A negative
@@ -377,30 +506,22 @@ const ABS_SLACK: f64 = 1e-37;
 
 impl QueryCodes {
     /// Quantize `q`, or `None` when it has a non-finite coordinate or a norm
-    /// past [`MAX_NORM`] — the caller then scans exactly.
-    pub(crate) fn new(q: &[f32]) -> Option<QueryCodes> {
+    /// past [`MAX_NORM`] — the caller then scans exactly. `centers` gives the
+    /// index's center slots, in order.
+    pub(crate) fn new<'a>(
+        q: &[f32],
+        centers: impl IntoIterator<Item = Option<&'a Center>>,
+    ) -> Option<QueryCodes> {
         let padded = q.len().div_ceil(Q4_BLOCK_DIMS) * Q4_BLOCK_DIMS;
-        let mut norm2 = 0.0f64;
-        let mut max = 0.0f64;
-        for &v in q {
-            if !v.is_finite() {
-                return None;
-            }
-            let v = f64::from(v);
-            norm2 += v * v;
-            max = max.max(v.abs());
-        }
-        let norm = norm2.sqrt() * (1.0 + 1e-12);
-        if norm.is_nan() || norm > MAX_NORM {
-            return None;
-        }
+        let norm = norm(q)?;
+        let mut rest: Vec<f64> = q.iter().map(|&v| f64::from(v)).collect();
+        let (spikes, max) = take_spikes(&mut rest);
         let mut codes = vec![0i8; padded];
         let mut resid2 = 0.0f64;
         let mut sum = 0i64;
         let scale = max / QUERY_LEVELS;
         if scale > 0.0 {
-            for (c, &v) in codes.iter_mut().zip(q) {
-                let v = f64::from(v);
+            for (c, &v) in codes.iter_mut().zip(&rest) {
                 let l = (v / scale).round().clamp(-QUERY_LEVELS, QUERY_LEVELS);
                 let e = v - scale * l;
                 resid2 += e * e;
@@ -408,13 +529,25 @@ impl QueryCodes {
                 *c = l as i8;
             }
         }
+        // ‖x‖ <= ‖c‖ + ‖x̂‖ + ‖x − c − x̂‖ for a row coded against a center.
+        //
         // `dot` accumulates in 8 lanes of `dim / 8` fused steps, then folds 8
         // lanes and an FMA tail: far fewer than `dim + 16` roundings, each at
         // most 2^-24 relative to the running magnitude sum `Σ|q_j x_j| <=
         // ‖q‖‖x‖`. Taking 2^-23 per step doubles that again for margin.
         let rel = (q.len() as f64 + 16.0) * f64::from(f32::EPSILON) + 1e-9;
+        let mut offsets = [None; MAX_CENTERS + 1];
+        offsets[0] = Some((0.0, 0.0));
+        for (slot, center) in offsets[1..].iter_mut().zip(centers) {
+            *slot = center.map(|c| {
+                let dot: f64 = q.iter().zip(&c.vector).map(|(&a, &b)| f64::from(a) * f64::from(b)).sum();
+                (dot, c.norm)
+            });
+        }
         Some(QueryCodes {
             codes,
+            spikes,
+            centers: offsets,
             scale,
             norm,
             resid: resid2.sqrt() * (1.0 + 1e-12),
@@ -423,22 +556,34 @@ impl QueryCodes {
         })
     }
 
+    /// `(q·c, ‖c‖)` for a row with `params`: zeros without a center, `None` if
+    /// its flags name one this index does not have or say nothing bounds it.
+    fn center_of(&self, params: RowParams) -> Option<(f64, f64)> {
+        if !params.bounded() {
+            return None;
+        }
+        *self.centers.get((params.flags >> CENTER_SHIFT) as usize)?
+    }
+
     /// `(lower, upper)` on the `f32` score of the row with `params` whose codes
-    /// give `dot_q4 == d`. Either end may be infinite: an unbounded row, or
+    /// give [`dot`](Self::dot)` == d`. Either end may be infinite: an unbounded row, or
     /// parameters that do not make sense (a damaged file), yield
     /// `(-inf, +inf)` — always re-scored, never wrongly skipped.
-    pub(crate) fn bounds(&self, params: RowParams, d: i32) -> (f64, f64) {
+    pub(crate) fn bounds(&self, params: RowParams, d: f64) -> (f64, f64) {
         const OPEN: (f64, f64) = (f64::NEG_INFINITY, f64::INFINITY);
         let resid = f64::from(params.resid);
         let recon = f64::from(params.recon);
         let scale = f64::from(params.scale);
-        if params.flags != 0 || !(resid >= 0.0 && recon >= 0.0 && valid_scale(scale)) {
+        let Some((center, center_norm)) = self.center_of(params) else {
+            return OPEN;
+        };
+        if !(resid >= 0.0 && recon >= 0.0 && valid_scale(scale)) {
             return OPEN;
         }
-        let approx = self.scale * scale * (i64::from(d) - OFFSET * self.sum) as f64;
+        let approx = center + scale * d;
         let bound = self.norm * resid
             + self.resid * recon
-            + self.rel * self.norm * (recon + resid)
+            + self.rel * self.norm * (center_norm + recon + resid)
             + ABS_SLACK;
         let (lo, hi) = (approx - bound, approx + bound);
         if lo.is_finite() && hi.is_finite() {
@@ -451,43 +596,49 @@ impl QueryCodes {
     /// Bounds for one stored row, straight from its codes.
     #[cfg(test)]
     pub(crate) fn bounds_for(&self, params: RowParams, codes: &[u8]) -> (f64, f64) {
-        if params.flags != 0 {
-            return self.bounds(params, 0);
+        if !params.bounded() {
+            return self.bounds(params, 0.0);
         }
         self.bounds(params, self.dot(codes))
     }
 
-    /// `dot_q4` of `codes` with this query.
-    pub(crate) fn dot(&self, codes: &[u8]) -> i32 {
-        dot_q4(codes, &self.codes)
+    /// `q̂` times the levels in `codes`: a row's `q̂·x̂`, but for its scale.
+    #[inline]
+    pub(crate) fn dot(&self, codes: &[u8]) -> f64 {
+        let d = i64::from(dot_q4(codes, &self.codes)) - OFFSET * self.sum;
+        let mut dot = self.scale * d as f64;
+        for &(byte, high, v) in &self.spikes {
+            let nibble = if high { codes[byte] >> 4 } else { codes[byte] & 0x0F };
+            dot += v * (i64::from(nibble) - OFFSET) as f64;
+        }
+        dot
     }
 
     /// The tighter `(lower, upper)` from both tiers: `d` is the first tier's
-    /// `dot_q4` (as given to [`bounds`](Self::bounds)), `d2` the refinement's.
+    /// `dot` (as given to [`bounds`](Self::bounds)), `d2` the refinement's.
     /// Same contract: damaged or unbounded parameters give `(-inf, +inf)`.
     pub(crate) fn refined_bounds(
         &self,
         params: RowParams,
-        d: i32,
+        d: f64,
         refine: RefineParams,
-        d2: i32,
+        d2: f64,
     ) -> (f64, f64) {
         const OPEN: (f64, f64) = (f64::NEG_INFINITY, f64::INFINITY);
         let scale = f64::from(params.scale);
         let scale2 = f64::from(refine.scale);
         let resid = f64::from(refine.resid);
         let recon = f64::from(refine.recon);
-        if params.flags != 0
-            || !(resid >= 0.0 && recon >= 0.0 && valid_scale(scale) && valid_scale(scale2))
-        {
+        let Some((center, center_norm)) = self.center_of(params) else {
+            return OPEN;
+        };
+        if !(resid >= 0.0 && recon >= 0.0 && valid_scale(scale) && valid_scale(scale2)) {
             return OPEN;
         }
-        let offset = OFFSET * self.sum;
-        let approx = self.scale
-            * (scale * (i64::from(d) - offset) as f64 + scale2 * (i64::from(d2) - offset) as f64);
+        let approx = center + scale * d + scale2 * d2;
         let bound = self.norm * resid
             + self.resid * recon
-            + self.rel * self.norm * (recon + resid)
+            + self.rel * self.norm * (center_norm + recon + resid)
             + ABS_SLACK;
         let (lo, hi) = (approx - bound, approx + bound);
         if lo.is_finite() && hi.is_finite() {
@@ -502,6 +653,9 @@ impl QueryCodes {
 mod tests {
     use super::*;
     use crate::simd::dot;
+
+    /// An index with no centers.
+    const NONE: [Option<&Center>; 0] = [];
 
     struct Rng(u64);
     impl Rng {
@@ -531,10 +685,20 @@ mod tests {
     }
 
     fn check_bounds(x: &[f32], q: &[f32]) {
+        check_bounds_at(x, q, None);
+        // Centers good, useless and absurd: every one must bound correctly.
+        let near: Vec<f32> = x.iter().enumerate().map(|(i, v)| v * (1.0 + (i % 3) as f32 * 0.01)).collect();
+        let huge: Vec<f32> = x.iter().map(|v| v * 1.5 + 1e9).collect();
+        for c in [near, huge, q.to_vec(), x.to_vec(), vec![0.0; x.len()]] {
+            check_bounds_at(x, q, Center::new(c).as_ref());
+        }
+    }
+
+    fn check_bounds_at(x: &[f32], q: &[f32], center: Option<&Center>) {
         let mut codes = vec![0u8; code_bytes(x.len())];
         let mut refine = vec![0u8; code_bytes(x.len())];
-        let (p, p2) = quantize_row(x, &mut codes, &mut refine);
-        let qc = QueryCodes::new(q).expect("finite query");
+        let (p, p2) = quantize_row(x, center.map(|c| (2, c)), &mut codes, &mut refine);
+        let qc = QueryCodes::new(q, [None, None, center]).expect("finite query");
         let f = f64::from(dot(q, x));
         let (lo, hi) = qc.bounds_for(p, &codes);
         assert!(lo <= f && f <= hi, "score {f} outside [{lo}, {hi}]");
@@ -580,7 +744,7 @@ mod tests {
         let x: Vec<f32> = (0..768).map(|_| r.gauss()).collect();
         let mut codes = vec![0u8; code_bytes(768)];
         let mut refine = vec![0u8; code_bytes(768)];
-        let (p, p2) = quantize_row(&x, &mut codes, &mut refine);
+        let (p, p2) = quantize_row(&x, None, &mut codes, &mut refine);
         // The refinement is much closer than the first tier alone.
         assert!(p2.resid * 8.0 < p.resid, "tier 2 {} vs tier 1 {}", p2.resid, p.resid);
         let lv = levels(&codes, 768);
@@ -605,23 +769,23 @@ mod tests {
             [f32::INFINITY, 0.0, 0.0, 0.0],
             [1e20, 0.0, 0.0, 0.0],
         ] {
-            let (p, p2) = quantize_row(&x, &mut codes, &mut refine);
+            let (p, p2) = quantize_row(&x, None, &mut codes, &mut refine);
             assert_eq!(p.flags, FLAG_UNBOUNDED);
-            let qc0 = QueryCodes::new(&[1.0, 0.0, 0.0, 0.0]).unwrap();
-            assert_eq!(qc0.refined_bounds(p, 0, p2, 0), (f64::NEG_INFINITY, f64::INFINITY));
-            let qc = QueryCodes::new(&[1.0, 0.0, 0.0, 0.0]).unwrap();
+            let qc0 = QueryCodes::new(&[1.0, 0.0, 0.0, 0.0], NONE).unwrap();
+            assert_eq!(qc0.refined_bounds(p, 0.0, p2, 0.0), (f64::NEG_INFINITY, f64::INFINITY));
+            let qc = QueryCodes::new(&[1.0, 0.0, 0.0, 0.0], NONE).unwrap();
             assert_eq!(qc.bounds_for(p, &codes), (f64::NEG_INFINITY, f64::INFINITY));
         }
-        assert!(QueryCodes::new(&[f32::NAN, 0.0]).is_none());
-        assert!(QueryCodes::new(&[1e20, 0.0]).is_none());
+        assert!(QueryCodes::new(&[f32::NAN, 0.0], NONE).is_none());
+        assert!(QueryCodes::new(&[1e20, 0.0], NONE).is_none());
     }
 
     #[test]
     fn zero_rows_and_queries_have_a_zero_width_bound_around_zero() {
         let mut codes = vec![0u8; code_bytes(3)];
         let mut refine = vec![0u8; code_bytes(3)];
-        let (p, _) = quantize_row(&[0.0, 0.0, 0.0], &mut codes, &mut refine);
-        let qc = QueryCodes::new(&[1.0, 2.0, 3.0]).unwrap();
+        let (p, _) = quantize_row(&[0.0, 0.0, 0.0], None, &mut codes, &mut refine);
+        let qc = QueryCodes::new(&[1.0, 2.0, 3.0], NONE).unwrap();
         let (lo, hi) = qc.bounds_for(p, &codes);
         assert!(lo <= 0.0 && 0.0 <= hi && hi - lo < 1e-30);
         // A never-written slot reads as all-zero bytes: also a zero score.
@@ -632,7 +796,7 @@ mod tests {
 
     #[test]
     fn damaged_parameters_open_the_bound_instead_of_lying() {
-        let qc = QueryCodes::new(&[1.0, 0.0]).unwrap();
+        let qc = QueryCodes::new(&[1.0, 0.0], NONE).unwrap();
         let open = (f64::NEG_INFINITY, f64::INFINITY);
         let bad = |scale: f32, resid: f32, recon: f32, flags: u32| RowParams {
             scale,
@@ -640,18 +804,18 @@ mod tests {
             recon,
             flags,
         };
-        assert_eq!(qc.bounds(bad(f32::NAN, 0.0, 0.0, 0), 0), open);
-        assert_eq!(qc.bounds(bad(1.0, -1.0, 0.0, 0), 0), open);
-        assert_eq!(qc.bounds(bad(1.0, 0.0, f32::NAN, 0), 0), open);
-        assert_eq!(qc.bounds(bad(1.0, 0.0, 0.0, 7), 0), open);
-        assert_eq!(qc.bounds(bad(f32::INFINITY, 0.0, 0.0, 0), 1), open);
+        assert_eq!(qc.bounds(bad(f32::NAN, 0.0, 0.0, 0), 0.0), open);
+        assert_eq!(qc.bounds(bad(1.0, -1.0, 0.0, 0), 0.0), open);
+        assert_eq!(qc.bounds(bad(1.0, 0.0, f32::NAN, 0), 0.0), open);
+        assert_eq!(qc.bounds(bad(1.0, 0.0, 0.0, 7), 0.0), open);
+        assert_eq!(qc.bounds(bad(f32::INFINITY, 0.0, 0.0, 0), 1.0), open);
         // Finite, but the writer never stores a negative scale.
-        assert_eq!(qc.bounds(bad(-1.0, 0.0, 0.0, 0), 1), open);
+        assert_eq!(qc.bounds(bad(-1.0, 0.0, 0.0, 0), 1.0), open);
     }
 
     #[test]
     fn damaged_refinement_parameters_open_the_bound() {
-        let qc = QueryCodes::new(&[1.0, 0.0]).unwrap();
+        let qc = QueryCodes::new(&[1.0, 0.0], NONE).unwrap();
         let open = (f64::NEG_INFINITY, f64::INFINITY);
         let p = RowParams {
             scale: 1.0,
@@ -666,11 +830,11 @@ mod tests {
             (1.0, 0.0, f32::NAN),
         ] {
             let p2 = RefineParams { scale, resid, recon };
-            assert_eq!(qc.refined_bounds(p, 0, p2, 0), open);
+            assert_eq!(qc.refined_bounds(p, 0.0, p2, 0.0), open);
         }
         // A damaged first tier opens the refined bound too.
         let flipped = RowParams { scale: -1.0, ..p };
-        assert_eq!(qc.refined_bounds(flipped, 0, RefineParams::ZERO, 0), open);
+        assert_eq!(qc.refined_bounds(flipped, 0.0, RefineParams::ZERO, 0.0), open);
         let p2 = RefineParams::from_le_bytes(RefineParams::ZERO.to_le_bytes());
         assert_eq!(p2, RefineParams::ZERO);
     }
@@ -694,7 +858,74 @@ mod tests {
         let x: Vec<f32> = (0..300).map(|_| r.gauss()).collect();
         let (mut a, mut b) = (vec![0u8; code_bytes(300)], vec![1u8; code_bytes(300)]);
         let (mut a2, mut b2) = (vec![2u8; code_bytes(300)], vec![3u8; code_bytes(300)]);
-        assert_eq!(quantize_row(&x, &mut a, &mut a2), quantize_row(&x, &mut b, &mut b2));
+        assert_eq!(quantize_row(&x, None, &mut a, &mut a2), quantize_row(&x, None, &mut b, &mut b2));
         assert_eq!((a, a2), (b, b2));
+    }
+
+    #[test]
+    fn a_center_removes_what_rows_share() {
+        let mut r = Rng(31);
+        let dim = 256;
+        let shared: Vec<f32> = (0..dim).map(|j| if j == 9 { 40.0 } else { r.unit() }).collect();
+        let rows: Vec<Vec<f32>> = (0..300).map(|_| shared.iter().map(|s| s + r.unit()).collect()).collect();
+        let nan = vec![f32::NAN; dim];
+        let all = rows.iter().chain([&nan]).map(|v| &v[..]);
+        let center = Center::mean(dim, all).expect("the NaN row is left out");
+        let (mut codes, mut refine) = (vec![0u8; code_bytes(dim)], vec![0u8; code_bytes(dim)]);
+        for x in &rows {
+            let (plain, _) = quantize_row(x, None, &mut codes, &mut refine);
+            let (moved, _) = quantize_row(x, Some((0, &center)), &mut codes, &mut refine);
+            assert_eq!(moved.flags, 1 << CENTER_SHIFT);
+            assert!(moved.resid * 5.0 < plain.resid, "{} vs {}", moved.resid, plain.resid);
+        }
+        // A row no nearer to the center than to the origin goes without it.
+        let away: Vec<f32> = center.vector().iter().map(|v| -v).collect();
+        let (p, _) = quantize_row(&away, Some((0, &center)), &mut codes, &mut refine);
+        assert_eq!(p.flags, 0);
+    }
+
+    #[test]
+    fn a_row_whose_center_is_missing_is_unbounded() {
+        let open = (f64::NEG_INFINITY, f64::INFINITY);
+        let center = Center::new(vec![1.0, 1.0]).unwrap();
+        let qc = QueryCodes::new(&[1.0, 0.0], [None, Some(&center)]).unwrap();
+        let p = |flags| RowParams { scale: 1.0, resid: 0.0, recon: 0.0, flags };
+        for center in [1, 3, 200] {
+            let p = p(center << CENTER_SHIFT);
+            assert_eq!(qc.bounds(p, 0.0), open);
+            assert_eq!(qc.refined_bounds(p, 0.0, RefineParams::ZERO, 0.0), open);
+        }
+        assert_ne!(qc.bounds(p(2 << CENTER_SHIFT), 0.0), open);
+        assert_eq!(qc.bounds(p(2 << CENTER_SHIFT | 1 << 16), 0.0), open, "an unknown flag");
+        assert!(Center::new(vec![f32::INFINITY]).is_none());
+        assert!(Center::new(vec![1e20]).is_none());
+        assert!(Center::mean(1, [].into_iter()).is_none());
+    }
+
+    /// A query with a few huge coordinates, as ada-002's are, is bounded as
+    /// tightly as one without.
+    #[test]
+    fn query_spikes_do_not_widen_the_bound() {
+        let mut r = Rng(17);
+        let dim = 300;
+        let x: Vec<f32> = (0..dim).map(|_| r.unit()).collect();
+        let flat: Vec<f32> = (0..dim).map(|_| r.unit()).collect();
+        let plain = QueryCodes::new(&flat, NONE).unwrap();
+        assert!(plain.spikes.is_empty());
+        // Both nibbles of a byte, the last block, and one spike too many.
+        for at in [vec![5usize], vec![5, 69, 299], vec![0, 64, 128, 200, 299]] {
+            let mut q = flat.clone();
+            for (i, &j) in at.iter().enumerate() {
+                q[j] = if i % 2 == 0 { 50.0 } else { -70.0 };
+            }
+            let qc = QueryCodes::new(&q, NONE).unwrap();
+            assert_eq!(qc.spikes.len(), at.len().min(MAX_SPIKES));
+            if at.len() <= MAX_SPIKES {
+                assert!(qc.resid < plain.resid * 1.1, "{} vs {}", qc.resid, plain.resid);
+            }
+            check_bounds(&x, &q);
+            check_bounds(&q, &x);
+            check_bounds(&q, &q);
+        }
     }
 }

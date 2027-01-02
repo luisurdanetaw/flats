@@ -636,7 +636,7 @@ impl Vm {
                     // per-element interpreted loop. Results come back
                     // most-similar first.
                     //
-                    // Goes to the index reader rather than `Db::search`, which
+                    // Goes to `Db::rank_rows` rather than `Db::search`, which
                     // would resolve a snapshot of its OWN: the ranking has to
                     // see the same live set the `WHERE` bitmap was masked with,
                     // or `TOP k` could rank a row the predicate had already
@@ -648,16 +648,11 @@ impl Vm {
                     // return fewer than `k` whenever the nearest neighbours
                     // happen not to match — and look entirely plausible.
                     let live = self.live_set(db, collection)?;
-                    let reader = db.reader(collection_id).ok_or(ExecError::Engine(
-                        crate::Error::UnknownCollectionName {
-                            name: collection.to_string(),
-                        },
-                    ))?;
                     let hits = match filter {
-                        None => reader.search_filtered(&vector, k, Some(live.bits()), None),
+                        None => db.rank_rows(collection_id, &vector, k, live, None),
                         Some(reg) => {
                             let bitmap = self.bitmap(reg)?;
-                            reader.search_filtered(&vector, k, Some(live.bits()), Some(&bitmap))
+                            db.rank_rows(collection_id, &vector, k, live, Some(bitmap))
                         }
                     }
                     .map_err(ExecError::Engine)?;

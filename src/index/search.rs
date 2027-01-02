@@ -1,5 +1,8 @@
 //! Exact top-`k` search over one index, in two passes.
 //!
+//! This is the search small indexes and strict databases use, and the one the
+//! faster 1-bit search (`index::one_bit`) falls back to; [`run`] picks.
+//!
 //! # The passes
 //! 1. **Bound** (parallel, sequential reads): every admitted row's 4-bit codes
 //!    give an interval `[lo, hi]` its `f32` score cannot leave (see
@@ -26,38 +29,49 @@
 //!
 //! # When the codes do not pay
 //! On some data the bounds rule out almost nothing: near-duplicate rows, or
-//! embeddings with one coordinate far larger than the rest (OpenAI's ada-002),
-//! which stretches the 4-bit scale. Two passes then cost MORE than one, so
+//! rows whose largest coordinates stretch the 4-bit scale and are not shared
+//! (shared ones are subtracted first; see `index::quant`, "Centers"). Two passes then cost MORE than one, so
 //! [`Strategy::Auto`] first tries the bounds on a small sample of rows and
 //! runs the exhaustive scan when they look too weak ([`codes_pay`]).
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use roaring::RoaringBitmap;
 
 use super::index::{FlatIndexInner, Ordinal, SearchResult};
+use super::one_bit;
 use super::quant::QueryCodes;
+use super::sketch::{CHUNK_BLOCKS, CHUNK_ROWS};
 use crate::error::Result;
 use crate::simd::dot;
 
 /// How a search runs. The default is what the engine uses.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SearchOptions {
-    /// Worker threads; `None` picks from the row count and the host.
+    /// Worker threads; `None` picks from the row count and the host, and lets
+    /// a 1-bit search share its scan with others.
     pub threads: Option<usize>,
     /// Which algorithm; see [`Strategy`].
     pub strategy: Strategy,
 }
 
-/// The search algorithm. Every strategy returns the same answer.
+/// The search algorithm. Every strategy returns the same answer: always, for
+/// `Strict`, `Exhaustive` and `Quantized`; and for the 1-bit search except
+/// with a chance of at most one in a trillion per search (`index::one_bit`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Strategy {
-    /// Two passes when the query can be quantized and a sample of the rows
-    /// says the codes will rule enough out, else exhaustive.
+    /// The 1-bit search when the index has a sketch and a sample says it will
+    /// rule enough out, else as `Strict`.
     #[default]
     Auto,
+    /// Two passes when the query can be quantized and a sample of the rows
+    /// says the codes will rule enough out, else exhaustive.
+    Strict,
+    /// The 1-bit search, if the index has a sketch and the query can be
+    /// bounded; else as `Quantized`.
+    Sketched,
     /// Score every admitted row from its `f32` vector.
     Exhaustive,
     /// The two-pass search (falls back to exhaustive for a query it cannot
@@ -70,9 +84,15 @@ pub enum Strategy {
 pub struct SearchStats {
     /// Threads used by the scan.
     pub threads: usize,
-    /// Whether the two-pass search ran.
+    /// Whether the codes were used, by the two-pass or the 1-bit search.
     pub quantized: bool,
-    /// Rows bounded again with their refinement codes (two passes only).
+    /// Whether the 1-bit search ran.
+    pub sketched: bool,
+    /// Searches that shared the scan, this one included (1-bit search only).
+    pub shared: usize,
+    /// Rows the 1-bit codes could not rule out (1-bit search only).
+    pub looked: usize,
+    /// Rows bounded again with their refinement codes.
     pub refined: usize,
     /// Rows scored from their `f32` vectors (every admitted row, for the
     /// exhaustive scan).
@@ -92,7 +112,7 @@ pub(super) struct Filter<'a> {
 
 impl Filter<'_> {
     #[inline]
-    fn admits(&self, id: usize) -> bool {
+    pub(super) fn admits(&self, id: usize) -> bool {
         if let Some(live) = self.live
             && live.get(id / 64).is_none_or(|w| w >> (id % 64) & 1 == 0)
         {
@@ -104,6 +124,40 @@ impl Filter<'_> {
             return false;
         }
         true
+    }
+
+    /// [`admits`](Self::admits) for the `CHUNK_ROWS` rows from `first` (a
+    /// multiple of that), a word per 64, none at or past `committed`.
+    pub(super) fn chunk(&self, first: usize, committed: usize) -> [u64; CHUNK_BLOCKS] {
+        let mut words = [0u64; CHUNK_BLOCKS];
+        let end = (first + CHUNK_ROWS).min(committed);
+        match self.allowed {
+            Some(allowed) => {
+                // Ordinals are u32, so `end` is at most 2^32: inclusive.
+                if first < end {
+                    for id in allowed.range(first as u32..=(end - 1) as u32) {
+                        let at = id as usize - first;
+                        words[at / 64] |= 1 << (at % 64);
+                    }
+                }
+            }
+            None => {
+                for (i, w) in words.iter_mut().enumerate() {
+                    let at = first + i * 64;
+                    *w = match end.saturating_sub(at) {
+                        0 => 0,
+                        n if n >= 64 => u64::MAX,
+                        n => (1 << n) - 1,
+                    };
+                }
+            }
+        }
+        if let Some(live) = self.live {
+            for (i, w) in words.iter_mut().enumerate() {
+                *w &= live.get(first / 64 + i).copied().unwrap_or(0);
+            }
+        }
+        words
     }
 }
 
@@ -141,36 +195,63 @@ fn plan_threads(requested: Option<usize>, rows: usize) -> usize {
     }
 }
 
-/// Run the search; `query` and `k` are already validated.
+/// Run the search; `query` and `k` are already validated. `rows` is `filter`
+/// in a form other threads can hold, asked for only if it is needed.
 pub(super) fn run(
-    inner: &FlatIndexInner,
+    inner: &Arc<FlatIndexInner>,
     query: &[f32],
     k: usize,
     filter: &Filter<'_>,
+    rows: impl FnOnce() -> one_bit::Rows,
     opts: &SearchOptions,
 ) -> Result<(Vec<SearchResult>, SearchStats)> {
     // ONE Acquire load: every row below it is addressable for the whole search.
     let committed = inner.count();
     let threads = plan_threads(opts.threads, committed);
-    let codes = match opts.strategy {
+    let qc = match opts.strategy {
         Strategy::Exhaustive => None,
-        Strategy::Quantized => QueryCodes::new(query),
-        Strategy::Auto => {
-            QueryCodes::new(query).filter(|qc| codes_pay(inner, query, qc, k, filter, committed))
-        }
+        _ => QueryCodes::new(query, inner.centers()),
     };
-    let (hits, stats) = match codes {
+    let sketch = if let (Some(_), Strategy::Auto | Strategy::Sketched) = (&qc, opts.strategy) {
+        one_bit::prepare(inner, query, k, committed)
+            .map(|p| {
+                let sample = one_bit::sample(inner, query, &p, k, filter, committed);
+                (p, sample)
+            })
+            .filter(|(_, sample)| sample.pays || opts.strategy == Strategy::Sketched)
+    } else {
+        None
+    };
+    let qc = match (qc, sketch) {
+        (Some(qc), Some((p, sample))) => {
+            let search = one_bit::Search::new(query, qc, p, &sample, k, rows(), committed);
+            if let Some((hits, stats)) = one_bit::run(inner, search, opts.threads)? {
+                return Ok((results(hits), stats));
+            }
+            // The scan it shared failed in someone else's thread. Theirs to
+            // report; this search goes the other way instead.
+            QueryCodes::new(query, inner.centers())
+        }
+        (qc, _) => qc,
+    };
+    let two_passes = |qc: &QueryCodes| match opts.strategy {
+        Strategy::Auto | Strategy::Strict => codes_pay(inner, query, qc, k, filter, committed),
+        _ => true,
+    };
+    let (hits, stats) = match qc.filter(two_passes) {
         Some(qc) => two_pass(inner, query, &qc, k, filter, committed, threads)?,
         None => exhaustive(inner, query, k, filter, committed, threads)?,
     };
-    let out = hits
-        .into_iter()
+    Ok((results(hits), stats))
+}
+
+fn results(hits: Vec<Hit>) -> Vec<SearchResult> {
+    hits.into_iter()
         .map(|h| SearchResult {
             id: Ordinal(h.id),
             score: h.score,
         })
-        .collect();
-    Ok((out, stats))
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -181,9 +262,9 @@ pub(super) fn run(
 /// — the row the old single-threaded scan kept on a tie, since it only
 /// replaced its worst entry on a strictly greater score.
 #[derive(Debug, Clone, Copy)]
-struct Hit {
-    score: f32,
-    id: u32,
+pub(super) struct Hit {
+    pub(super) score: f32,
+    pub(super) id: u32,
 }
 
 impl Ord for Hit {
@@ -232,13 +313,13 @@ impl PartialEq for Low {
 impl Eq for Low {}
 
 /// The `k` greatest items seen.
-struct Best<T: Ord> {
+pub(super) struct Best<T: Ord> {
     k: usize,
     heap: BinaryHeap<Reverse<T>>,
 }
 
 impl<T: Ord + Copy> Best<T> {
-    fn new(k: usize, rows: usize) -> Self {
+    pub(super) fn new(k: usize, rows: usize) -> Self {
         // `k` is a user operand that can be i64::MAX: reserve for the smaller
         // of it and the rows that exist (see `Reader::search_filtered`).
         Best {
@@ -247,7 +328,7 @@ impl<T: Ord + Copy> Best<T> {
         }
     }
 
-    fn offer(&mut self, item: T) {
+    pub(super) fn offer(&mut self, item: T) {
         if self.heap.len() < self.k {
             self.heap.push(Reverse(item));
         } else if let Some(Reverse(worst)) = self.heap.peek()
@@ -259,7 +340,7 @@ impl<T: Ord + Copy> Best<T> {
     }
 
     /// The `k`-th greatest, once there are `k`.
-    fn floor(&self) -> Option<T> {
+    pub(super) fn floor(&self) -> Option<T> {
         if self.heap.len() < self.k {
             return None;
         }
@@ -273,7 +354,7 @@ impl<T: Ord + Copy> Best<T> {
     }
 
     /// Greatest first.
-    fn into_sorted(self) -> Vec<T> {
+    pub(super) fn into_sorted(self) -> Vec<T> {
         let mut v: Vec<T> = self.heap.into_iter().map(|Reverse(x)| x).collect();
         v.sort_unstable_by(|a, b| b.cmp(a));
         v
@@ -384,6 +465,9 @@ fn exhaustive(
     let stats = SearchStats {
         threads,
         quantized: false,
+        sketched: false,
+        shared: 0,
+        looked: 0,
         refined: 0,
         rescored,
         bound_time: started.elapsed(),
@@ -422,7 +506,7 @@ fn codes_pay(
         }
         let params = inner.params(id, committed);
         scores.push(dot(query, inner.row(id, committed)));
-        uppers.push(if params.flags == 0 {
+        uppers.push(if params.bounded() {
             let d = qc.dot(inner.codes(id, committed));
             let d2 = qc.dot(inner.refine_codes(id, committed));
             let (_, first) = qc.bounds(params, d);
@@ -454,9 +538,9 @@ fn codes_pay(
 struct Bounded {
     /// The `k` best lower bounds in this range.
     seeds: Best<Low>,
-    /// Every row not yet ruled out: ordinal, its first-tier `dot_q4` (for the
+    /// Every row not yet ruled out: ordinal, its first-tier dot (for the
     /// refined bound), and its upper bound.
-    candidates: Vec<(u32, i32, f64)>,
+    candidates: Vec<(u32, f64, f64)>,
 }
 
 fn bound_range(
@@ -469,7 +553,7 @@ fn bound_range(
     b: usize,
 ) -> Result<Bounded> {
     let mut seeds = Best::new(k, b - a);
-    let mut candidates: Vec<(u32, i32, f64)> = Vec::new();
+    let mut candidates: Vec<(u32, f64, f64)> = Vec::new();
     let mut prune_at = 4096usize;
     for id in a..b {
         if check_due(id, a) {
@@ -479,10 +563,10 @@ fn bound_range(
             continue;
         }
         let params = inner.params(id, committed);
-        let d = if params.flags == 0 {
+        let d = if params.bounded() {
             qc.dot(inner.codes(id, committed))
         } else {
-            0 // unbounded: `bounds` ignores it
+            0.0 // unbounded: `bounds` ignores it
         };
         let (lo, hi) = qc.bounds(params, d);
         if lo > f64::NEG_INFINITY {
@@ -538,7 +622,7 @@ fn two_pass(
             .map(|s| f64::from(dot(query, inner.row(s.id as usize, committed))))
             .fold(f64::INFINITY, f64::min)
     };
-    let survivors: Vec<(u32, i32)> = candidates
+    let survivors: Vec<(u32, f64)> = candidates
         .into_iter()
         .flatten()
         .filter(|&(_, _, hi)| hi >= threshold)
@@ -555,7 +639,7 @@ fn two_pass(
             }
             let row = id as usize;
             let params = inner.params(row, committed);
-            if params.flags == 0 {
+            if params.bounded() {
                 let refine = inner.refine_params(row, committed);
                 let d2 = qc.dot(inner.refine_codes(row, committed));
                 let (_, hi) = qc.refined_bounds(params, d, refine, d2);
@@ -580,6 +664,9 @@ fn two_pass(
     let stats = SearchStats {
         threads,
         quantized: true,
+        sketched: false,
+        shared: 0,
+        looked: 0,
         refined: survivors.len(),
         rescored,
         bound_time,

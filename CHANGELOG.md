@@ -46,10 +46,20 @@ follow [docs/versioning.md](docs/versioning.md).
 
 ### Changed
 
+- **Large collections are searched 2.8 to 3.7× faster**, by ruling rows out with
+  1-bit codes before the 4-bit ones: 1M × 768 real embeddings in 4.2 ms, from
+  15.5 ms. The codes are built in memory in the background (about 108 bytes a
+  row at 768 dimensions); nothing on disk changes. At most one search in 10¹²
+  can miss a row that belongs in its answer; `Db::set_strict_search(true)`
+  (and its counterpart in every SDK) keeps to bounds that cannot fail.
+- **Concurrent searches share scans.** Searches of a collection that arrive
+  together read its 1-bit codes once, up to 32 at a time: 32 callers get about
+  1,800 searches a second at 1M × 768, from about 390 each on its own. Answers
+  do not change, and a lone search starts at once as before. Helper threads are
+  kept for five seconds instead of started for every search.
 - **Search is ~6× faster at 1M random vectors, and still exact.** How much
-  real embeddings gain depends on the model: 2–4× on 300k × 768 InstructorXL,
-  nothing on OpenAI's ada-002, where a sample of the rows detects that the
-  codes cannot help and the plain scan runs instead. It scans 4-bit
+  real embeddings gain depends on the model: about 5× on both 300k × 768
+  InstructorXL and 110k × 1536 OpenAI ada-002. It scans 4-bit
   codes of every row (an eighth of the bytes) with a provable error bound per
   row, re-checks the few rows the bound cannot rule out with a second 4-bit
   tier, and scores only the rest from the `f32` vectors; a large collection
@@ -57,6 +67,9 @@ follow [docs/versioning.md](docs/versioning.md).
   for bit, to an exhaustive scan, ties included (the lower ordinal wins). The
   index file is ~25% larger (768-dim), and each insert spends a few µs
   computing codes.
+- **Vector index format v5:** the 4-bit codes are of each vector minus an
+  average of the rows, which is what makes them work on ada-002. Older files
+  are upgraded when opened (about 0.2 s for 60k × 768).
 - **The public API is curated:** internal modules are private unless the
   `internals` feature is on (tests only, no semver).
 - **A damaged or missing store file is refused** when the WAL can't rebuild
@@ -99,6 +112,8 @@ follow [docs/versioning.md](docs/versioning.md).
   - a CREATE that couldn't make its files (a full disk) halted the database
     (the files are now made before it is logged);
   - two concurrent bulk inserts could insert the same primary key.
+- **Inserts slowed down as a collection grew:** checking that a key is free
+  listed every live row, on every insert. It now looks only at that key's rows.
 - **Needless compaction:** a large insert into a nearly full collection could
   start a rebuild with nothing to reclaim, because rows still being inserted
   were counted as dead.

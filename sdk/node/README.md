@@ -290,6 +290,8 @@ db.setStatementTimeout(2000);   // stop any statement running longer than 2 s
 db.setStatementTimeout(null);   // off again (the default)
 
 db.interrupt();                 // stop everything running right now
+
+db.setStrictSearch(true);       // never miss a row, not even 1 search in a trillion; ~3x slower on large collections
 ```
 
 A stopped statement throws (or rejects with) `flats.InterruptedError`, and
@@ -301,7 +303,8 @@ they're synchronous there as well: neither has to wait for anything.
 
 `new flats.Database(path)` is synchronous, like `better-sqlite3`: each call
 holds the event loop until it returns. That's fine for scripts and CLIs, but
-a search over a million vectors takes about 100 ms. In a server, use the
+a search over a million vectors takes several milliseconds, and a large
+insert far longer. In a server, use the
 Promise API instead. Every call runs on libuv's thread pool, so the event
 loop keeps serving requests while Flats works:
 

@@ -318,25 +318,48 @@ comparison cap: they are rebalanced internally so they stay cheap.
 
 ## Performance
 
-Search is exact and still reads every live row, but through 4-bit codes of
-the vectors (an eighth of their bytes); only the few rows the codes cannot
-rule out are read in full. Time is still roughly proportional to
-`rows × dim`, and bound by memory bandwidth. Rough figures on a desktop CPU
-at 768 dimensions:
+Search is exact and still passes over every live row, but through small codes
+of the vectors; only the few rows the codes cannot rule out are read in full.
+Time is still roughly proportional to `rows × dim`, and bound by memory
+bandwidth. Median of 50 searches for the top 10 on a desktop CPU, over real
+text embeddings:
 
-| Live rows | One search |
-|---|---|
-| 200,000 | ~4.5 ms |
-| 1,000,000 | ~16 ms |
+| Collection | 1-bit codes (default) | Strict |
+|---|---|---|
+| 110,000 × 1,536 (OpenAI ada-002) | 1.5 ms | 4.2 ms |
+| 300,000 × 768 (InstructorXL) | 1.6 ms | 5.2 ms |
+| 1,000,000 × 768 (InstructorXL) | 4.2 ms | 15.5 ms |
+
+**The 1-bit codes** are for collections of at least 32,768 rows and 64 to 4,096
+dimensions:
+
+- They live in memory: `dimensions / 8 + 12` bytes per row, 108 MB for
+  1M × 768.
+- They are built in the background once you search, in about 10 s for
+  1M × 768, and again after an open or a compaction. Searches meanwhile run at
+  the strict speed.
+- They rule rows out by a bound that is allowed to fail, with a known chance:
+  **at most one search in a trillion misses a row** it should have returned.
+  Scores and order are always exact.
+
+**Strict search** uses only bounds that cannot fail, and no memory for 1-bit
+codes. Turn it on with `set_strict_search(True)` in Python,
+`setStrictSearch(true)` in Node and Java, `flats_set_strict_search(db, 1)` in C
+or `Db::set_strict_search(true)` in Rust. It applies until the database is closed.
 
 On a machine with more memory bandwidth than the one measured (about
 34 GB/s), it is proportionally faster: the scan of the codes is the
 floor.
 
 - **Filter when you can.** A `WHERE` matching 10% of rows searched 1M rows in
-  ~4 ms.
-- **Throughput** stops scaling past a few concurrent searches: they compete
-  for memory bandwidth.
+  ~4 ms (strict).
+- **Search from many threads at once.** Searches of one collection that arrive
+  while another is running wait for it, then share one pass over the 1-bit
+  codes, up to 32 at a time. At 1M × 768 that is about 1,800 searches a second
+  from 32 callers, where a single caller gets about 220. Each waits longer: a
+  median of 15 ms instead of 4. Sharing changes no answer, and a timeout or an
+  interrupt stops only the searches it is meant for. Strict searches do not
+  share.
 - **Smaller dimensions are proportionally faster.** A 384-dim model searches
   twice as fast as a 768-dim one.
 - Flats suits collections up to around a million vectors at interactive
