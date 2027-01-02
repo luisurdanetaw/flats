@@ -407,6 +407,9 @@ Everything random prints its seed, and the seed replays the workload.
 ## 12. Benchmark: Flats and pgvector
 
 pgvector is what most people already use, so it's the comparison that matters.
+**These numbers predate the 1-bit search and shared scans**, so Flats is now faster
+on large collections than the tables here show. They have not been measured again yet.
+
 **In short: exact against exact, Flats is about 70 times faster. Against
 pgvector's approximate index, pgvector is faster and handles far more traffic
 without a filter, but misses some results; Flats never misses one, and wins with
