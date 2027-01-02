@@ -431,6 +431,47 @@ fn salvage_of_a_compacted_collection_never_misplaces_rows() {
     db.close().unwrap();
 }
 
+/// What salvage decided to skip stays skipped: a crash right after it, before
+/// any checkpoint, must not bring the old numbering's records back.
+#[test]
+fn a_crash_after_a_salvage_brings_nothing_back() {
+    for lost in ["metadata.snap", "tuples.snap", "both", "everything"] {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let db = open(dir.path());
+            db.execute(SCHEMA).unwrap();
+            for id in 0..10 {
+                insert(&db, id);
+            }
+            db.execute("DELETE FROM t WHERE id < 5;").unwrap();
+            assert!(db.compact_now(0).unwrap());
+            insert(&db, 30);
+            drop(db);
+        }
+        match lost {
+            "both" => {
+                damage(&store(dir.path(), "metadata.snap"));
+                damage(&store(dir.path(), "tuples.snap"));
+            }
+            "everything" => std::fs::remove_dir_all(dir.path().join("collection-0")).unwrap(),
+            one => damage(&store(dir.path(), one)),
+        }
+        let db = salvage(dir.path()).unwrap();
+        let mut expect = ids(&db);
+        assert!(expect.is_empty() || expect == [30], "{lost}: {expect:?}");
+        drop(db); // a crash
+        let db = open(dir.path());
+        assert_eq!(ids(&db), expect, "{lost}");
+        assert_eq!(search_ids(&db), expect, "{lost}");
+        insert(&db, 31);
+        expect.push(31);
+        drop(db); // and another
+        let db = open(dir.path());
+        assert_eq!(ids(&db), expect, "{lost}");
+        db.close().unwrap();
+    }
+}
+
 #[test]
 fn salvage_on_a_healthy_database_changes_nothing() {
     let dir = tempfile::tempdir().unwrap();
@@ -456,6 +497,112 @@ fn salvage_does_not_paper_over_a_damaged_catalog() {
         salvage(dir.path()),
         Err(Error::CorruptSnapshot(_))
     ));
+}
+
+// ---------------------------------------------------------------------------
+// The vector index's header: two slots, and a damaged one falls back to the
+// other. The first checkpoint writes the second slot.
+// ---------------------------------------------------------------------------
+
+const SLOT_A: usize = 0;
+const SLOT_B: usize = 4096;
+
+fn damage_header(dir: &Path, slot: usize) {
+    let path = store(dir, "vectors.idx");
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[slot + 20] ^= 0x5A;
+    std::fs::write(path, bytes).unwrap();
+}
+
+#[test]
+fn a_damaged_spare_header_costs_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    checkpointed_then_tail(dir.path());
+    damage_header(dir.path(), SLOT_A);
+    let db = open(dir.path());
+    assert_eq!(ids(&db), (0..13).collect::<Vec<_>>());
+    assert_eq!(search_ids(&db), (0..13).collect::<Vec<_>>());
+    db.close().unwrap();
+}
+
+#[test]
+fn a_damaged_newest_header_refuses_to_open_and_salvages_the_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    checkpointed_then_tail(dir.path());
+    damage_header(dir.path(), SLOT_B);
+    let before = tree(dir.path());
+    let why = refusal(dir.path());
+    assert!(why.contains("vectors.idx"), "{why}");
+    assert_eq!(tree(dir.path()), before, "a refused open changes nothing");
+
+    let db = salvage(dir.path()).unwrap();
+    assert_eq!(ids(&db), vec![10, 11, 12]);
+    assert_eq!(search_ids(&db), vec![10, 11, 12]);
+    for file in ["metadata.snap.damaged", "tuples.snap.damaged"] {
+        assert!(store(dir.path(), file).exists(), "{file} is kept");
+    }
+    insert(&db, 50);
+    drop(db); // a crash
+    let db = open(dir.path());
+    assert_eq!(ids(&db), vec![10, 11, 12, 50]);
+    assert_eq!(search_ids(&db), vec![10, 11, 12, 50]);
+    db.close().unwrap();
+}
+
+/// With both snapshots damaged too, the older header says "never
+/// checkpointed". It must not be believed.
+#[test]
+fn a_damaged_header_and_both_snapshots_are_not_taken_for_a_new_collection() {
+    let dir = tempfile::tempdir().unwrap();
+    checkpointed_then_tail(dir.path());
+    damage_header(dir.path(), SLOT_B);
+    damage(&store(dir.path(), "metadata.snap"));
+    damage(&store(dir.path(), "tuples.snap"));
+    refusal(dir.path());
+
+    let db = salvage(dir.path()).unwrap();
+    assert_eq!(
+        ids(&db),
+        Vec::<i64>::new(),
+        "nothing says which rows still fit"
+    );
+    insert(&db, 50);
+    drop(db); // a crash
+    let db = open(dir.path());
+    assert_eq!(ids(&db), vec![50]);
+    assert_eq!(search_ids(&db), vec![50]);
+    db.close().unwrap();
+}
+
+/// After a compaction the older header is from before it. Starting the log
+/// there would put old rows on renumbered ones.
+#[test]
+fn a_damaged_header_in_a_compacted_collection_never_misplaces_rows() {
+    for lose_snapshots in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let db = open(dir.path());
+            db.execute(SCHEMA).unwrap();
+            for id in 0..10 {
+                insert(&db, id);
+            }
+            db.execute("DELETE FROM t WHERE id < 5;").unwrap();
+            assert!(db.compact_now(0).unwrap());
+            insert(&db, 30);
+            drop(db); // no checkpoint after the flip
+        }
+        damage_header(dir.path(), SLOT_B);
+        if lose_snapshots {
+            damage(&store(dir.path(), "metadata.snap"));
+            damage(&store(dir.path(), "tuples.snap"));
+        }
+        refusal(dir.path());
+        let db = salvage(dir.path()).unwrap();
+        let expect = if lose_snapshots { vec![] } else { vec![30] };
+        assert_eq!(ids(&db), expect);
+        assert_eq!(search_ids(&db), expect);
+        db.close().unwrap();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -533,6 +680,50 @@ fn a_damaged_store_never_opens_with_rows_missing() {
                 assert!(why.contains(victim), "seed {seed}: {why}");
             }
             Err(other) => panic!("seed {seed}: {victim}: unexpected error {other:?}"),
+        }
+    }
+}
+
+/// The same property with several files of the collection damaged at once, the
+/// vector index's two headers among them.
+#[test]
+fn several_damaged_files_never_open_with_rows_missing() {
+    let expect: Vec<i64> = (0..13).collect();
+    for compacted in [false, true] {
+        let golden = tempfile::tempdir().unwrap();
+        checkpointed_then_tail(golden.path());
+        if compacted {
+            let db = open(golden.path());
+            insert(&db, 99);
+            db.execute("DELETE FROM t WHERE id = 99;").unwrap();
+            assert!(db.compact_now(0).unwrap());
+            drop(db);
+        }
+        for mask in 0..16u32 {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir(dir.path().join("collection-0")).unwrap();
+            for (path, bytes) in tree(golden.path()) {
+                let to = dir.path().join(path.strip_prefix(golden.path()).unwrap());
+                std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+                std::fs::write(to, bytes).unwrap();
+            }
+            if mask & 1 != 0 {
+                damage(&store(dir.path(), "metadata.snap"));
+            }
+            if mask & 2 != 0 {
+                damage(&store(dir.path(), "tuples.snap"));
+            }
+            if mask & 4 != 0 {
+                damage_header(dir.path(), SLOT_A);
+            }
+            if mask & 8 != 0 {
+                damage_header(dir.path(), SLOT_B);
+            }
+            if let Ok(db) = Db::open(dir.path(), &[], opts()) {
+                assert_eq!(ids(&db), expect, "compacted {compacted}, damage {mask:04b}");
+                assert_eq!(search_ids(&db), expect);
+                db.close().unwrap();
+            }
         }
     }
 }

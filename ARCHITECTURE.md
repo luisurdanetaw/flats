@@ -425,7 +425,15 @@ Two properties make the min-watermark scheme sound:
   stores reset, the damaged file is kept as `<name>.damaged`, and the
   collection's floor is set to the vector index's watermark, so exactly the
   records the log proves replay, none land on renumbered rows, and the LSN
-  counter resumes above every checkpoint. See `open_collection_with`.
+  counter resumes above every checkpoint. The reset stores are written with
+  that watermark, so later opens skip the same records. See
+  `open_collection_with`.
+- **A damaged vector header counts as evidence too.** Falling back to the older
+  slot is how a torn header write is survived, and then no other store is
+  further along. If one is, or if none survives to compare with, the older slot
+  doesn't prove the collection was never checkpointed: `open` refuses, and
+  salvage takes its floor from the surviving stores, or from the end of the log
+  when there are none.
 
 Same SWMR posture as the flat index: each store is a `!Clone` `Writer` (lives
 in the applier) + cloneable `Reader`s, though internally it's a plain Mutex for
@@ -544,11 +552,18 @@ reopens.
 **DROP** is DDL on the log, like CREATE: `Record::DropCollection { id }` (WAL
 v6 — an append, so v5 logs still replay). Apply, on the commit thread:
 
-1. persist `catalog.snap` without the collection — **the commit point**;
-2. unpublish it from the read path (reads already holding it finish against
+1. unpublish it from the read path (reads already holding it finish against
    their own handles; unlinked files stay mapped until released);
-3. release its writers;
+2. release its writers;
+3. persist `catalog.snap` without the collection;
 4. delete `collection-{id}/` and any `.compact` / `.old` sibling.
+
+**A catalog write that fails after a CREATE or DROP** (a full disk, say) doesn't
+undo the statement or halt the log. The record is already durable, and every
+checkpoint writes the catalog before the log is cut, so the next one retries it;
+a restart before that replays the record. Until the catalog has stopped naming a
+dropped collection its files stay, and a compaction, which renumbers rows,
+writes a catalog that is behind before it flips.
 
 **Ids are never reused.** `catalog.snap` v4 carries `next_id`, one past the
 highest id ever issued, so "below `next_id` and not registered" means
@@ -556,7 +571,7 @@ highest id ever issued, so "below `next_id` and not registered" means
 records still in the log: a data record for a dropped id gets the
 deterministic verdict `Rejected(CollectionDropped)` (never an apply failure,
 so never a halt), a replayed `CreateCollection` of it is skipped, and an
-open-time config cannot revive it. A crash between steps 1 and 4 leaves files
+open-time config cannot revive it. A crash between steps 3 and 4 leaves files
 that `Db::open` deletes before opening anything. An insert that resolved the
 collection before the drop and logged after it is refused with
 `UnknownCollection`.

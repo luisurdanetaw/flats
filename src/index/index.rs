@@ -482,6 +482,7 @@ impl FlatIndex {
 
         let s0 = read_slot(&mmap, 0);
         let s1 = read_slot(&mmap, 1);
+        let fell_back = s0.is_none() || s1.is_none();
         let (mut active_slot, mut slot) = match (s0, s1) {
             (Some(a), Some(b)) => {
                 if b.seq > a.seq {
@@ -532,7 +533,9 @@ impl FlatIndex {
             return Err(Error::CorruptHeader);
         }
 
-        build(mmap, MapSync::new(&file)?, dim, active_slot, slot)
+        let (mut writer, reader) = build(mmap, MapSync::new(&file)?, dim, active_slot, slot)?;
+        writer.fell_back = fell_back;
+        Ok((writer, reader))
     }
 }
 
@@ -753,6 +756,7 @@ fn build(
         staged: None,
         centers: in_use,
         centers_synced: AtomicUsize::new(in_use),
+        fell_back: false,
         scratch: vec![0u8; geometry.code_stride],
         scratch_refine: vec![0u8; geometry.code_stride],
     };
@@ -783,6 +787,8 @@ pub struct Writer {
     centers: usize,
     /// How many of them the last `sync_data` flushed: what a header may claim.
     centers_synced: AtomicUsize,
+    /// See [`Writer::header_fell_back`].
+    fell_back: bool,
     /// One row of codes (and of refinement codes), built here before being
     /// copied into the mapping.
     scratch: Vec<u8>,
@@ -978,6 +984,13 @@ impl Writer {
     /// which WAL prefix is already folded in.
     pub fn checkpoint_lsn(&self) -> u64 {
         self.checkpoint_lsn
+    }
+
+    /// Whether one header slot was unreadable when the file was opened. The
+    /// other may be older than the last checkpoint, so `checkpoint_lsn` and
+    /// the row count are then only lower bounds.
+    pub fn header_fell_back(&self) -> bool {
+        self.fell_back
     }
 
     /// Current high-water mark.

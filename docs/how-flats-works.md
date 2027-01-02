@@ -128,9 +128,11 @@ caller:         run the statement again on fresh data (up to 10 times)
 ### CREATE and DROP
 
 ```
-CREATE   log it → make the files → write catalog.snap → publish
-DROP     log it → write catalog.snap without it (point of no return) → delete files
+CREATE   make the files → log it (committed) → write catalog.snap → publish
+DROP     log it (committed) → unpublish → write catalog.snap without it → delete files
 ```
+
+If `catalog.snap` can't be written (a full disk, say), the next checkpoint tries again. The log keeps the record until it succeeds.
 
 Collection ids are never reused, so old log records for a dropped collection are recognized and skipped.
 
@@ -176,6 +178,7 @@ cut the torn tail off the log                          ◄── or later writes
 |---|---|
 | half-written last log record | dropped; it was never acknowledged |
 | torn vector header | use the other one |
+| damaged vector header, and the other one is older than the snapshots | **refuse to open**; `open_salvage` keeps what the log proves |
 | leftover `.tmp`, real file there | deleted; that replacement never happened |
 | only the `.tmp` left (NTFS can do this) | if complete, finish the rename |
 | missing or damaged snapshot, log still has everything | rebuild from the log |

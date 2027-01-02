@@ -105,6 +105,14 @@ follow [docs/versioning.md](docs/versioning.md).
     recovery were lost (and rows deleted since came back) at the next crash:
     new frames landed behind the tear, where recovery stops (recovery now
     cuts the log back to its last valid frame);
+  - a `tuples.snap` over 4 GiB could be written but not read back (the file's
+    own size now says how long it is; the format is unchanged, so one written
+    before this opens too);
+  - a damaged newest header in `vectors.idx` could open with rows missing; it
+    is now refused like any damaged store, and `Db::open_salvage` gets past it;
+  - a crash soon after `Db::open_salvage`, before the next checkpoint, could
+    bring back records the salvage had skipped, on the wrong rows after a
+    compaction (what it skips is now on disk);
   - a kill during CREATE COLLECTION could leave the database unable to open
     (the vector index is now created atomically).
 - **Power loss** (from the sync-order check): the database directory,
@@ -113,6 +121,8 @@ follow [docs/versioning.md](docs/versioning.md).
   - an idle collection held WAL truncation back forever;
   - a CREATE that couldn't make its files (a full disk) halted the database
     (the files are now made before it is logged);
+  - a full disk while writing `catalog.snap` halted the database after a CREATE
+    or DROP (the next checkpoint now retries it);
   - two concurrent bulk inserts could insert the same primary key.
 - **Inserts slowed down as a collection grew:** checking that a key is free
   listed every live row, on every insert. It now looks only at that key's rows.
