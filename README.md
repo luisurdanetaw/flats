@@ -1,4 +1,4 @@
-# Flats
+<h1 align="center"><img src="docs/logo/flats-dark.svg" alt="Flats" height="120"></h1>
 
 A tiny, embeddable vector database. Exact (brute-force) similarity search over
 `mmap`'d vectors, a write-ahead log for durability, metadata filters through
