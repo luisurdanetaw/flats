@@ -10,8 +10,8 @@ Today's harnesses (`docs/testing.md`) find bugs, but two kinds don't replay:
 - **Races.** `concurrent_differential` and `crash_kill` run real threads
   with real timing. The crash-mid-checkpoint bug failed about 1 run in 5 at
   the same seed.
-- **Power loss.** A SIGKILL keeps the page cache, so nothing tests that every
-  `fsync` and directory sync is really where it has to be.
+- **Power loss.** `power_loss/` cuts the power of a virtual machine, which is
+  faithful but slow, and runs by hand. In a simulation, every test could do it.
 
 Deterministic simulation, the approach used by FoundationDB, TigerBeetle and
 Turso, removes both gaps. One seed decides everything: the order threads run

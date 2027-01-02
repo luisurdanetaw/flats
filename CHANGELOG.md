@@ -28,6 +28,7 @@ follow [docs/versioning.md](docs/versioning.md).
   - `Db::backup`, `Db::open_salvage`, `Db::stats`, `Db::row_count`;
   - `Db::interrupt` and statement timeouts (`Limits`);
   - `flats::diagnostics::set_log_hook`.
+- **NumPy in the Python SDK**: arrays as vectors, NumPy numbers as values.
 - **SDK conveniences**: `upsert`, `get`/`delete` by key, `collections`,
   `describe`; cursors that stream large results.
 - **Safety limits**: statement size, expression depth and term caps;
@@ -40,7 +41,8 @@ follow [docs/versioning.md](docs/versioning.md).
   the usual layout.
 - **Testing**: differential testing against a reference model and against
   SQLite; SIGKILL and fault-point crash tests; a syscall-order power-loss
-  check; coverage-guided fuzzing; concurrency tests; upgrade tests against a
+  check; power cuts in a virtual machine; one set of cases, random workloads and
+  lifecycle stress tests for every SDK; coverage-guided fuzzing; concurrency tests; upgrade tests against a
   database written by the previous build; coverage measurement. Nightly CI
   runs all of it on fresh seeds and files issues (`docs/testing.md`).
 
@@ -114,6 +116,17 @@ follow [docs/versioning.md](docs/versioning.md).
   - two concurrent bulk inserts could insert the same primary key.
 - **Inserts slowed down as a collection grew:** checking that a key is free
   listed every live row, on every insert. It now looks only at that key's rows.
+- **SDKs:**
+  - Node: closing an async iterator while it was reading crashed the process
+    (fixed by `Gwsq`);
+  - Python asyncio: closing a cursor after a cancelled read crashed the
+    process, and the next read skipped rows;
+  - Python: integers over 64 bits were stored as another number, a statement
+    was cut at a NUL and still run, and a vector under a misspelled column name
+    was accepted;
+  - Node: a lone surrogate was stored as U+FFFD, and text holding a NUL was
+    refused;
+  - all: batches accepted infinity in a FLOAT column.
 - **Needless compaction:** a large insert into a nearly full collection could
   start a rebuild with nothing to reclaim, because rows still being inserted
   were counted as dead.
