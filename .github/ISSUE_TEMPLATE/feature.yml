@@ -1,0 +1,22 @@
+name: Idea
+description: Something Flats should do
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: Flats is small on purpose. Please check the non-goals in `CLAUDE.md` before suggesting a feature.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+      description: The real task, with sizes if they matter. Not the solution yet.
+    validations: { required: true }
+  - type: textarea
+    id: today
+    attributes:
+      label: What do you do today instead?
+    validations: { required: true }
+  - type: textarea
+    id: idea
+    attributes:
+      label: Your idea, if you have one

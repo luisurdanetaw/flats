@@ -1,0 +1,38 @@
+name: Bug
+description: Something gives a wrong answer, fails or crashes
+labels: [bug]
+body:
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: The smallest complete program or statements that show it. We run this first.
+    validations: { required: true }
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected, and what happened
+      description: Include the full error message.
+    validations: { required: true }
+  - type: dropdown
+    id: where
+    attributes:
+      label: Where
+      options: [Rust, C, Python, Node.js, Java, V-SQL, Documentation]
+    validations: { required: true }
+  - type: input
+    id: version
+    attributes:
+      label: Commit, operating system and CPU
+      placeholder: 47bc224, Ubuntu 24.04, x86_64
+    validations: { required: true }
+  - type: dropdown
+    id: found
+    attributes:
+      label: How did you find it?
+      options:
+        - It happened to me while using Flats
+        - I was reading the code, and then reproduced it
+        - An AI tool pointed it out, and I reproduced it myself
+        - I have not reproduced it
+    validations: { required: true }
