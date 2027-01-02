@@ -67,7 +67,9 @@ class Flats:
         return self.db.execute("SELECT bucket FROM t WHERE id = ?;", [key])[0][0]
 
     def ready(self):
-        pass
+        from vs_pgvector import settle
+
+        settle(self.search, self.queries)
 
 
 class SQLite:
@@ -234,6 +236,7 @@ def run(name, directory):
     for batch in batches:
         system.insert(batch)
     out = {"load_per_s": ROWS / (time.time() - start), "runs": []}
+    system.queries = queries
     start = time.time()
     system.ready()
     out["index_s"] = time.time() - start

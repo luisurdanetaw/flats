@@ -129,9 +129,8 @@ corpus so it keeps growing across nights.
 
 Baseline (2027-01-01): **95.5% of lines, 94.0% of regions, 83.3% of
 branches** of `src/`. Without the unit tests that live in the same files: 92.3%
-of lines and 87.1% of branches. The nightly job fails below 93% lines and publishes the
-HTML report. Most of what is missed is
-error handling.
+of lines and 87.1% of branches. The nightly job fails below 93% lines and
+publishes the HTML report. Most of what is missed is error handling.
 
 ## Power loss, from the syscall trace
 
