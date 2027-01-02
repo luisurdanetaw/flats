@@ -2,11 +2,12 @@ name: Contributions
 
 # Holds outside pull requests to CONTRIBUTING.md.
 #
-# pull_request_target, so that it also runs for a first-time contributor without
-# an approval. That event has the base repository's token, so this job must never
-# check out or run the pull request's code: the checkout below is main's.
+# The plain pull_request event: its token can only read, and GitHub blocks
+# pull_request_target on public repositories by default. A first-time
+# contributor's run waits for the maintainer's approval, like the rest of CI.
+# The script comes from main, so a pull request can't loosen it by accident.
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, edited, reopened, synchronize, labeled, unlabeled]
 
 permissions:
