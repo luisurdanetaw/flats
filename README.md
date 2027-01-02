@@ -27,7 +27,10 @@ a server: open a directory and query it from the same process. CPU only.
   backups, performance, errors.
 - SDK guides: [Python](sdk/python/README.md) · [Node.js](sdk/node/README.md) ·
   [Java](sdk/java/README.md) · [C](sdk/c/README.md). Rust: the crate docs (`cargo doc --open`) and below.
-- [Architecture](ARCHITECTURE.md): how it works and what is guaranteed.
+- [How Flats works](docs/how-flats-works.md), with benchmarks, and the
+  [architecture](ARCHITECTURE.md): what is guaranteed, and why.
+- [Testing](docs/testing.md) · [Security](docs/security.md) ·
+  [Versioning](docs/versioning.md) · [Changelog](CHANGELOG.md)
 
 ## Quickstart
 
@@ -176,8 +179,9 @@ Vectors of independent random numbers, which no real model produces, gain
 nothing from the 1-bit codes and are searched at the strict speed.
 
 Approximate (ANN) indexes still answer a single query faster if missing some
-of the true top 10 is acceptable. Flats is built for collections up to a few hundred thousand vectors,
-for exact filtered results, and for data that changes constantly.
+of the true top 10 is acceptable. Flats is built for collections up to about a
+million vectors, for exact filtered results, and for data that changes
+constantly.
 
 ## Building and testing
 

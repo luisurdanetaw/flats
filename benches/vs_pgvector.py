@@ -17,6 +17,9 @@ The data is https://huggingface.co/datasets/Qdrant/arxiv-titles-instructorxl-emb
 (768 dimensions). The queries are rows held out of it. Each row also gets a
 random `bucket` from 0 to 999 to filter on.
 
+Flats clients are threads, so run `flats` with a free-threaded Python (3.14t) or
+the interpreter's lock limits its searches per second.
+
 Every answer is scored against an exact search done with NumPy. Run one system
 at a time (stop the container for `flats`): they compete for memory.
 
@@ -117,6 +120,23 @@ def hammer(search, queries, offset):
     return done / SECONDS
 
 
+def settle(search, queries):
+    """Search until it stops getting faster. The first search after an open
+    starts building the 1-bit codes in the background; until they are ready,
+    searches run without them. Returns about how long that took."""
+    start, best, at = time.time(), float("inf"), 0.0
+    while time.time() - start < at + 6:
+        times = []
+        for q in queries[:50]:
+            t = time.perf_counter()
+            search(q)
+            times.append(time.perf_counter() - t)
+        now = float(np.median(times))
+        if now < best * 0.8:
+            best, at = now, time.time() - start
+    return at
+
+
 def save(directory, name, result):
     with open(os.path.join(directory, f"{name}.json"), "w") as f:
         json.dump(result, f, indent=1)
@@ -144,7 +164,7 @@ def flats(directory):
         save(directory, "flats-load", {"load_s": out["load_s"]})
     with open(os.path.join(directory, "flats-load.json")) as f:
         out["load_s"] = json.load(f)["load_s"]
-    out["index_s"] = 0
+    out["index_s"] = settle(lambda q: db.search("t", memoryview(q), k=K, returning=["id"]), queries)
     out["disk_mb"] = sum(e.stat().st_blocks * 512 for d, _, _ in os.walk(path) for e in os.scandir(d) if e.is_file()) / 1e6
     for name, below in FILTERS.items():
         where = None if below is None else f"bucket < {below}"

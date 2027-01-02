@@ -407,102 +407,109 @@ Everything random prints its seed, and the seed replays the workload.
 ## 12. Benchmark: Flats and pgvector
 
 pgvector is what most people already use, so it's the comparison that matters.
-**These numbers predate the 1-bit search and shared scans**, so Flats is now faster
-on large collections than the tables here show. They have not been measured again yet.
 
-**In short: exact against exact, Flats is about 70 times faster. Against
-pgvector's approximate index, pgvector is faster and handles far more traffic
-without a filter, but misses some results; Flats never misses one, and wins with
-a filter that keeps about 1% of the rows.**
+**In short: on 300,000 real embeddings, one exact Flats search takes about as
+long as one search of pgvector's approximate index, which misses 8% of the
+results at its default setting. With a filter, Flats is faster. pgvector handles
+more unfiltered searches at once at that size, and should win on collections much
+larger than these.**
 
 **The setup.** 300,000 real embeddings (arXiv titles, 768 dimensions), 200
 held-out queries, top 10, everything in memory. Same machine for both (Ryzen 7
-8700F, WSL2), one at a time. pgvector 1.0.0 on PostgreSQL 17, with its default
-HNSW index and a normal index on the filter column.
+8700F, 8 cores, WSL2), one at a time, on 2027-01-01. pgvector 1.0.0 on
+PostgreSQL 17, with its default HNSW index and a normal index on the filter
+column.
 
 **Why recall is a column.** The two answer different questions:
 
 ```
-Flats (exact):    score every allowed row (section 6)       → the true top 10, always
+Flats (exact):    check every allowed row (section 6)       → the true top 10
 HNSW (pgvector):  walk a graph towards the query,           → probably the top 10
                   keeping the ef_search best rows seen
 
 recall = how many of the true top 10 came back
 ```
 
-`ef_search` is HNSW's dial: higher finds more and takes longer.
+`ef_search` is HNSW's dial: higher finds more and takes longer. Flats' default
+search may miss a row in at most 1 search in 10¹² (section 6); none was missed
+here. Strict search removes even that, and is about 3 times slower without a
+filter.
 
 | rows the filter keeps | system | recall | median | searches/s, 8 clients |
 |---|---|---|---|---|
-| all | **Flats** | **100%** | 5–6 ms | 210–290 |
-| | pgvector, `ef_search` 40 (default) | 92% | **1.4 ms** | **4,200** |
-| | pgvector, `ef_search` 100 | 97% | 2.9 ms | 2,100–3,100 |
-| | pgvector, `ef_search` 400 | 99% | 9 ms | 630 |
-| | pgvector, no HNSW (exact) | 100% | 400 ms | 20 |
-| 10% | **Flats** | **100%** | 3.7 ms | 780 |
-| | pgvector, `ef_search` 100 | 91% | 3.5 ms | 1,500 |
-| | pgvector, `ef_search` 400 | 97% | 9 ms | 630 |
-| 1% | **Flats** | **100%** | **1.4 ms** | **1,600–1,700** |
-| | pgvector, `ef_search` 40 (default) | 89% | 21 ms | 270 |
-| | pgvector, `ef_search` 200 | 100% | 11 ms | 550 |
-| 0.1% | Flats | 100% | 0.9 ms | 1,500–1,600 |
-| | pgvector | 100% | 0.9 ms | **6,400** |
+| all | **Flats** | **100%** | **1.1–1.4 ms** | 2,400 |
+| | pgvector, `ef_search` 40 (default) | 92% | 1.5 ms | **3,800** |
+| | pgvector, `ef_search` 100 | 96% | 3.0 ms | 2,000 |
+| | pgvector, `ef_search` 400 | 99% | 9.2 ms | 590 |
+| | pgvector, no HNSW (exact) | 100% | 400 ms | 14 |
+| 10% | **Flats** | **100%** | **2.1–2.4 ms** | 940 |
+| | pgvector, `ef_search` 40 (default) | 86% | 8.2 ms | 1,500 |
+| | pgvector, `ef_search` 100 | 91% | 3.3 ms | 1,500 |
+| | pgvector, `ef_search` 400 | 98% | 9.1 ms | 660 |
+| 1% | **Flats** | **100%** | **0.4 ms** | **10,300** |
+| | pgvector, `ef_search` 40 (default) | 88% | 23 ms | 270 |
+| | pgvector, `ef_search` 400 | 100% | 13 ms | 530 |
+| 0.1% | **Flats** | **100%** | **0.25 ms** | **16,600** |
+| | pgvector | 100% | 0.9–1.5 ms | 4,600–5,900 |
 
 | | Flats | pgvector |
 |---|---|---|
-| Load 300,000 rows | 8 s | 9 s |
-| Build the index | none | 76 s, on 8 cores |
+| Load 300,000 rows | 8 s | 14 s |
+| Build the index | about 4 s in the background, at the first search after opening | 90 s, on 8 cores |
 | Disk | 1.2 GB | 2.5 GB (half is the HNSW index) |
 
 **Exact against exact**, the like-for-like comparison (one client, median):
 
 | rows the filter keeps | Flats | pgvector, no HNSW | |
 |---|---|---|---|
-| all | 5–6 ms | 400 ms | Flats ~70x faster |
-| 10% | 3.7 ms | 83 ms | ~22x |
-| 1% | 1.4 ms | 11 ms | ~8x |
-| 0.1% | 0.9 ms | 0.9 ms | a tie |
+| all | 1.4 ms | 400 ms | Flats ~280x faster |
+| 10% | 2.4 ms | 84 ms | ~35x |
+| 1% | 0.4 ms | 13 ms | ~30x |
+| 0.1% | 0.25 ms | 0.9 ms | ~4x |
 
-Flats reads 4-bit codes, an eighth of the bytes, on several cores. PostgreSQL
-reads every full vector, here with its default number of parallel workers.
+Flats rules most rows out from one bit per dimension, on several cores.
+PostgreSQL reads every full vector, here with its default number of parallel
+workers.
 
 **Why it comes out this way**
 
-- **No filter: HNSW wins.** It looks at a few thousand rows; Flats reads a code for every row. One Flats search already uses several cores, so eight at once share the same memory bandwidth.
-- **It gets worse with size.** Flats' work grows with the row count and HNSW's barely does, so at millions of rows expect the gap to widen.
-- **1% filter: Flats wins.** It knows the 3,000 matching rows before scoring any. HNSW meets them by chance on its walk, about one in a hundred. At a higher `ef_search`, PostgreSQL gives up on the graph and sorts those rows, which is exact too.
-- **0.1% filter: a tie for one client.** Both just score 300 rows. PostgreSQL serves more clients, partly because it runs a process per client; the Flats clients share one Python process.
+- **No filter, one client: about even.** HNSW looks at a few thousand rows on one core. Flats looks at a 1-bit code for every row, on all of them.
+- **No filter, many clients:** Flats searches that arrive together share a scan, but HNSW at its default still does more at this size. At 96% recall it does fewer.
+- **It changes with size.** Flats' work grows with the row count and HNSW's barely does. At 100,000 rows Flats is ahead with many clients too (below); at many millions, expect HNSW to win.
+- **10% filter:** Flats is faster for one client and slower for eight, and finds more than HNSW in both. It is the slowest filter for Flats.
+- **1% filter: Flats wins clearly.** It knows the 3,000 matching rows before scoring any. HNSW meets them by chance on its walk, about one in a hundred. At a higher `ef_search`, PostgreSQL gives up on the graph and sorts those rows, which is exact too.
 
 **What it doesn't show**
 
 - The filter column is random. A filter related to the query (its topic, say) can make HNSW better or worse.
-- One dataset, one size, one machine. Writes during searches weren't measured.
-- Flats runs inside the client and pgvector is reached over a local socket, as each would be used.
+- One dataset and one machine.
+- Flats runs inside the client and pgvector is reached over a local socket, as each would be used. The round trip is part of pgvector's times.
+- The Flats clients are threads in a Python without the global lock. In an ordinary Python, 8 threads get about 800–1,150 searches a second, whatever the filter, because they share that lock.
 - HNSW was built with its default settings. A slower build gives better recall.
 
 **Throughput, with SQLite too.** 100,000 of the same rows, operations per
 second at the best of 1, 8 and 32 clients. Every write waits for the disk.
-SQLite uses the sqlite-vec extension, which is exact.
+SQLite uses the sqlite-vec extension, which is exact; its column was measured two
+days earlier.
 
-| operation | Flats | SQLite | pgvector, exact | pgvector, HNSW (98% recall) |
+| operation | Flats | SQLite | pgvector, exact | pgvector, HNSW (97% recall) |
 |---|---|---|---|---|
-| search | 820–860 | 40–90 | 50 | **2,800** |
-| search, filter keeps 1% | **8,100** | 70 | 3,600 | 3,800 |
-| get a row by key | 310,000 | **1,200,000** | 49,000 | 50,000 |
-| insert one row, 1 client | 430–460 | 1,000 | **1,100** | 270 |
-| insert one row, 32 clients | 3,300 | 1,000 | **13,700** | 1,900 |
-| bulk load, rows | **42,000–46,000** | 12,000 | 42,000 | 32,000, then 59 s to index |
+| search | **7,600** | 40–90 | 50 | 2,500 |
+| search, filter keeps 1% | **21,000** | 70 | 3,300 | 3,400 |
+| get a row by key | 330,000 | **1,200,000** | 42,000 | 44,000 |
+| insert one row, 1 client | 550–620 | **1,000** | 800 | 200 |
+| insert one row, 32 clients | 8,300–8,700 | 1,000 | **10,700** | 1,600 |
+| bulk load, rows | 33,000–41,000 | 12,000 | **45,000** | 27,000, then 67 s to index |
 
-- **Search:** Flats beats both exact systems by about 10 times or more. HNSW beats Flats by about 3 times and misses 2% of the results.
+- **Search:** at this size Flats does about 3 times what HNSW does, and finds everything.
 - **Get by key:** Flats and SQLite are function calls; PostgreSQL is a round trip to another process.
-- **Single inserts are Flats' weak spot.** Each commit makes the log file longer, so the disk must also record its new size: about 1.5 ms here, against 0.6 ms for overwriting space that already exists. PostgreSQL and SQLite can reuse their log files. Commits that arrive together share one sync, which is why more clients help.
-- **Reading while writing:** with 8 searching and 8 inserting, Flats does about 710 searches and 330–350 inserts a second. HNSW does 1,400 and 800.
-- **Fairness:** SQLite and PostgreSQL got one process per client; Flats got threads in a Python without the global lock. sqlite-vec was built with its AVX code on, and tried with other settings. A plain SQLite table with an index on the filter column might do better on the 1% row.
+- **Single inserts, one client:** each commit makes the log file longer, so the disk must also record its new size. PostgreSQL and SQLite can reuse their log files. Commits that arrive together share one sync, which is why more clients help. Against a table with an HNSW index, Flats inserts 3 to 5 times faster.
+- **Reading while writing:** with 8 searching and 8 inserting, Flats does about 3,000 searches and 1,250 inserts a second. HNSW does 1,150 and 670.
+- **Fairness:** SQLite and PostgreSQL got one process per client. sqlite-vec was built with its AVX code on, and tried with other settings. A plain SQLite table with an index on the filter column might do better on the 1% row.
 
-**When to pick which.** Choose pgvector for heavy traffic, millions of rows, or
-data that already lives in PostgreSQL. Choose Flats for an embedded database,
-when a missed result matters, or for selective filters on up to a few hundred
-thousand rows.
+**When to pick which.** Choose pgvector for many millions of rows, or data that
+already lives in PostgreSQL. Choose Flats for an embedded database, when a missed
+result matters, or for filtered search, on up to about a million rows.
 
 To rerun it: `benches/vs_pgvector.py` has the steps at the top, and checks every
 answer against a separate exact search in NumPy. `benches/throughput.py` does the
